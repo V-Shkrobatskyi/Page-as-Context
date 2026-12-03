@@ -8,6 +8,10 @@ correct them if publication moves to another day. Historical dates below are
 GitHub publication dates in UTC, not store approval dates. Store availability
 and artifact details belong in the linked GitHub Release.
 
+## Unreleased documentation
+
+- Add the reproducible 2.2.8 context payload benchmark, per-page results, methodology and evidence archive. This documentation update does not rebuild or replace published extension or plugin packages.
+
 ## Release history
 
 | Extension | Release date | Packages |
