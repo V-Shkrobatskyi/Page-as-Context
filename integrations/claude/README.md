@@ -1,7 +1,7 @@
 # Page as Context for Claude
 
 For installation, updates and removal, use the [app package guide](PACKAGE-README.md).
-Current source package version: **1.2.8**. Build examples below use that version;
+Current source package version: **1.2.9**. Build examples below use that version;
 dated acceptance records and release notes retain the versions actually tested.
 
 One private macOS Apple silicon integration for Claude Desktop and Claude Code. Both installation formats use the same source directory, server, helper, runtime and version. Client entry points retain independent credentials. Uses the shared MCP server,
@@ -17,9 +17,9 @@ official Node 24.10.0 macOS arm64 archive and pinned MCPB build tooling:
 npm ci --prefix integrations/claude --ignore-scripts
 node scripts/mcp/build-claude-package.mjs \
   --archive /path/to/node-v24.10.0-darwin-arm64.tar.gz \
-  --output 'artifacts/mcp/Claude 1.2.8 macOS arm64'
+  --output 'artifacts/mcp/Claude 1.2.9 macOS arm64'
 node scripts/mcp/check-claude-package.mjs \
-  'artifacts/mcp/Claude 1.2.8 macOS arm64/Page-as-Context-Claude-1.2.8-macOS-arm64.mcpb'
+  'artifacts/mcp/Claude 1.2.9 macOS arm64/Page-as-Context-Claude-1.2.9-macOS-arm64.mcpb'
 ```
 
 The archive's official Node checksum is verified before extraction. Output
@@ -84,13 +84,13 @@ and has not been submitted to a public directory.
 The same `package/` source includes `.claude-plugin/plugin.json` and `.mcp.json`.
 The Desktop entry point selects `--client desktop` by default; the Code manifest
 explicitly selects `--client code`. No model/tool argument selects identity.
-Both current source formats are version 1.2.8. A root `plugin.json` mirrors plugin identity for
+Both current source formats are version 1.2.9. A root `plugin.json` mirrors plugin identity for
 the common package inventory verifier; Desktop reads `manifest.json` instead.
 
 ```sh
 node scripts/mcp/build-chatgpt-package.mjs --client claude-code \
   --archive /private/tmp/node-v24.10.0-darwin-arm64.tar.gz \
-  --output 'artifacts/mcp/Claude 1.2.8 plugin macOS arm64'
+  --output 'artifacts/mcp/Claude 1.2.9 plugin macOS arm64'
 ```
 
 Check the extracted marketplace using its bundled `runtime/node` with
@@ -102,19 +102,15 @@ https://code.claude.com/docs/en/plugins-reference
 
 ## Browser instance profiles
 
-To reconnect this client to another instance of the configured browser, prepare
-setup with its instance ID and extension ID, review the switch and confirm it.
-Compare the fresh pairing code and approve in the browser. The new identity is
-activated only after successful pairing; denial, timeout or `cancel_browser_setup`
-keeps the previous profile selected. Profiles are stored separately under
-`profiles/<browser>/instances/<instanceId>/<credentialId>.json`, with an
-`active.json` pointer per browser. Legacy `<browser>.json` remains readable until
-replacement. Other AI clients and browser profiles keep separate credentials.
+To add or reconnect a browser profile, prepare setup with its instance ID and
+extension ID, then confirm and approve the pairing code in that profile.
+Successful pairing adds the profile or refreshes its credentials. Other profiles
+stay configured. `list_shared_tabs` includes the profile instance ID alongside
+each authorized tab.
 
-Pairing alone grants a new Native client no tab access. After approval choose
-**AI: Read** or **AI: Write** again on each source tab, even if it was already
-shared. Manual mode uses **Connect selected tab**. Tab grants, Write, connection
-IDs and session approvals are never copied from the previous instance.
+Choose **AI: Read** or **AI: Write** on each source tab after pairing. Manual
+mode uses **Connect selected tab**. Each profile retains its own tab grants and
+action approvals.
 
 ## Historical aligned release 1.2.2
 

@@ -56,7 +56,7 @@ test('confirmed setup returns pairing code without waiting and never shares secr
   assert.equal(started.code, 'ABCDEF12'); assert.equal(f.installed, 1); assert.equal(f.paired, 1);
   assert.equal((await f.setup.call('prepare_browser_setup', args)).error, 'setup-already-running');
   const credential = f.credential;
-  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credential, undefined);
+  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credentials.length, 0);
   assert.equal((await lstat(join(f.profileDirectory, 'chrome/instances', credential.instanceId, `${credential.credentialId}.json`))).mode & 0o777, 0o600);
   assert.equal(JSON.stringify(started).includes(credential.secret), false);
   assert.equal(JSON.stringify(await f.setup.call('setup_status', {})).includes(credential.credentialId), false);
@@ -66,7 +66,7 @@ test('confirmed setup returns pairing code without waiting and never shares secr
   assert.equal((await f.setup.call('confirm_browser_setup', { requestId: plan.requestId, confirmed: true })).error, 'setup-confirmation-required');
   const again = await f.setup.call('prepare_browser_setup', args);
   await f.setup.call('confirm_browser_setup', { requestId: again.requestId, confirmed: true });
-  assert.equal(f.installed, 1); assert.deepEqual((await profileStore('chrome', f.profileDirectory).read()).credential, credential);
+  assert.equal(f.installed, 1); assert.deepEqual((await profileStore('chrome', f.profileDirectory).read()).credentials, [credential]);
   assert.notEqual(f.credential.secret, credential.secret);
 });
 test('mismatched instance, invalid extension, extra paths and unsafe inputs fail closed', async t => {
@@ -74,7 +74,7 @@ test('mismatched instance, invalid extension, extra paths and unsafe inputs fail
   const plan = await f.setup.call('prepare_browser_setup', args);
   await f.setup.call('confirm_browser_setup', { requestId: plan.requestId, confirmed: true }); f.approve(); await waitFor(f.setup, plan.requestId, 'approved');
   const reconnect = await f.setup.call('prepare_browser_setup', request());
-  assert.equal(reconnect.previousInstanceId, args.instanceId); assert.match(reconnect.reason, /another browser instance/u);
+  assert.match(reconnect.reason, /alongside the existing profiles/u);
   assert.equal((await f.setup.call('prepare_browser_setup', { ...args, extensionId: '../../escape' })).error, 'invalid-setup-arguments');
   await assert.rejects(f.setup.call('prepare_browser_setup', { ...args, directory: '/tmp/other' }), /invalid-setup-arguments/u);
   assert.equal(f.installed, 1);
@@ -84,7 +84,7 @@ test('closing a client cancels pending pairing without activating the candidate'
   await f.setup.call('confirm_browser_setup', { requestId: plan.requestId, confirmed: true });
   await f.setup.close();
   assert.deepEqual(await f.setup.call('get_pairing_status', { requestId: plan.requestId }), { requestId: plan.requestId, status: 'cancelled' });
-  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credential, undefined);
+  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credentials.length, 0);
 });
 
 test('prepared confirmation expires and cannot be used in another client session', async t => {
@@ -118,24 +118,25 @@ test('adding a second browser preserves the existing host and refuses foreign re
 });
 
 for (const outcome of ['approve', 'cancel', 'pairing-rejected', 'pairing-code-changed', 'pairing-approval-timeout', 'browser-connection-timeout', 'close']) {
-  test(`instance replacement preserves the previous selection until ${outcome}`, async t => {
+  test(`adding a profile preserves existing credentials until ${outcome}`, async t => {
     const f = await fixture(t), a = request(), store = profileStore('chrome', f.profileDirectory);
     const first = await f.setup.call('prepare_browser_setup', a);
     await f.setup.call('confirm_browser_setup', { requestId: first.requestId, confirmed: true });
     f.approve(); await waitFor(f.setup, first.requestId, 'approved');
-    const previous = await store.read(), b = request();
+    const previous = await store.read(), [original] = previous.credentials, b = request();
     const next = await f.setup.call('prepare_browser_setup', b);
-    assert.equal(next.previousInstanceId, a.instanceId);
+    assert.match(next.reason, /alongside the existing profiles/u);
     assert.deepEqual(await store.read(), previous);
     await f.setup.call('confirm_browser_setup', { requestId: next.requestId, confirmed: true });
     const candidate = f.credential;
-    assert.notEqual(candidate.secret, previous.credential.secret);
-    assert.notEqual(candidate.credentialId, previous.credential.credentialId);
+    assert.notEqual(candidate.secret, original.secret);
+    assert.notEqual(candidate.credentialId, original.credentialId);
     assert.deepEqual(await store.read(), previous);
     if (outcome === 'approve') {
       f.approve(); await waitFor(f.setup, next.requestId, 'approved');
-      assert.equal((await store.read()).credential.instanceId, b.instanceId);
-      assert.deepEqual(await privateJson(join(f.profileDirectory, 'chrome/instances', a.instanceId, `${previous.credential.credentialId}.json`)), previous.credential);
+      assert.deepEqual((await store.read()).credentials, [original, candidate]);
+      assert.deepEqual((await f.setup.call('setup_status', {})).instanceIds, [a.instanceId, b.instanceId]);
+      assert.deepEqual(await privateJson(join(f.profileDirectory, 'chrome/instances', a.instanceId, `${original.credentialId}.json`)), original);
     } else {
       if (outcome === 'cancel') assert.deepEqual(await f.setup.call('cancel_browser_setup', { requestId: next.requestId }), { requestId: next.requestId, status: 'cancelled' });
       else if (outcome === 'close') await f.setup.close();
@@ -171,9 +172,9 @@ test('late pairing approval after cancellation cannot activate a profile', async
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(Object.hasOwn(cancelled, 'error'), false);
   assert.match(cancelled.instructions, /Revoke the unused pairing/u);
-  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credential, undefined);
+  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credentials.length, 0);
 });
-test('activation failure after browser approval keeps the previous profile and explains unused pairing', async t => {
+test('activation failure after browser approval keeps existing profiles and explains unused pairing', async t => {
   let failActivation = false;
   const f = await fixture(t, 'Activation client', { profileStore(browser, directory) {
     const store = profileStore(browser, directory);
@@ -189,12 +190,12 @@ test('activation failure after browser approval keeps the previous profile and e
   const failed = await waitFor(f.setup, next.requestId, 'failed');
   assert.match(failed.instructions, /Revoke the unused pairing/u); assert.deepEqual(await store.read(), previous);
 });
-test('another process changing selection invalidates a prepared confirmation', async t => {
+test('another process changing the profile index invalidates a prepared confirmation', async t => {
   const f = await fixture(t), plan = await f.setup.call('prepare_browser_setup', request());
   const store = profileStore('chrome', f.profileDirectory), external = await store.stage(randomUUID()); await store.activate(external, null);
   const result = await f.setup.call('confirm_browser_setup', { requestId: plan.requestId, confirmed: true });
   assert.equal(result.error, 'profile-changed'); assert.equal(f.paired, 0);
-  assert.deepEqual((await store.read()).credential, external);
+  assert.deepEqual((await store.read()).credentials, [external]);
 });
 test('a competing activation during pairing wins over the stale job', async t => {
   const f = await fixture(t), plan = await f.setup.call('prepare_browser_setup', request());
@@ -202,7 +203,7 @@ test('a competing activation during pairing wins over the stale job', async t =>
   const store = profileStore('chrome', f.profileDirectory), external = await store.stage(randomUUID()); await store.activate(external, null);
   f.approve();
   assert.equal((await waitFor(f.setup, plan.requestId, 'failed')).error, 'profile-changed');
-  assert.deepEqual((await store.read()).credential, external);
+  assert.deepEqual((await store.read()).credentials, [external]);
 });
 
 test('cancellation retains cleanup warnings without reporting an operation error', async t => {
@@ -215,5 +216,5 @@ test('cancellation retains cleanup warnings without reporting an operation error
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(Object.hasOwn(cancelled, 'error'), false);
   assert.match(cancelled.cleanupWarning, /cleanup could not finish/u);
-  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credential, undefined);
+  assert.equal((await profileStore('chrome', f.profileDirectory).read()).credentials.length, 0);
 });

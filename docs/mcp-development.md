@@ -258,25 +258,32 @@ approvals. HTTP diagnostics show connection state without secrets or page metada
 See [HFS setup, trust boundary and verification limits](hfs-integration.md).
 
 
-### Switching a plugin to another browser instance
+### Connecting multiple browser profiles
 
-Call `prepare_browser_setup` with the new instance ID and review its explanation
-and changes. After explicit confirmation, `confirm_browser_setup` creates fresh
-credentials and starts code pairing. Only successful pairing activates the new
-profile. `cancel_browser_setup` cancels a prepared or pending request; denial,
-timeout and activation failure leave the previous profile selected. At the
-activation commit boundary, cancellation waits and reports the committed result.
-If the browser approved pairing but local activation failed, revoke the unused
-pairing in the browser before retrying.
+Call `prepare_browser_setup` with the profile's instance ID. After explicit
+confirmation, `confirm_browser_setup` creates credentials and starts code
+pairing. Successful pairing adds that profile or replaces its credentials if
+the instance was already configured. Use `cancel_browser_setup` to cancel a
+prepared or pending request. At the activation commit boundary, cancellation
+waits and reports the committed result. If the browser approved pairing but
+local activation failed, revoke the unused pairing in the browser before retrying.
 
 Profiles are isolated by client, browser and instance under
 `<client>/profiles/<browser>/instances/<instanceId>/<credentialId>.json`.
-`<browser>/active.json` selects the last successfully paired identity. Legacy
-`<browser>.json` credentials remain readable until replacement; they are archived
-when setup creates a candidate. A pending candidate never becomes the selected
-profile through discovery. A running plugin notices selection changes without an
-MCP restart. Old connection IDs, snapshots, Write and session approvals are not
-transferred, and in-flight actions are never replayed on the new instance.
+`<browser>/active.json` lists the approved credentials for that client and
+browser. The first successful setup with the new helper upgrades the index,
+retaining the previously selected credentials or the legacy `<browser>.json`
+credentials. Other credentials on disk require fresh pairing. A running plugin
+picks up changes without an MCP restart. Any plugin copies sharing this profile
+directory need a helper that supports the upgraded index.
+
+`list_shared_tabs` combines authorized tabs from reachable profiles of the
+selected browser and returns an `instanceId` for each tab. An incomplete list
+includes `partial` and `unavailableProfiles`. Each profile can report a
+last-focused tab. If several match, `resolve_shared_tab` returns
+`ambiguous-tab`. Rediscover connection IDs issued by older plugin versions
+after upgrading. Each new ID resolves to one profile and credential, and the
+extension verifies grants and approvals there.
 
 ## Exact targeted reads
 

@@ -13,7 +13,7 @@ setup and pairing do not grant tab access.
    Firefox uses the Gecko add-on ID, never its `moz-extension` URL UUID.
 2. Call `prepare_browser_setup` with `instanceId` and `extensionId`. Briefly
    describe the changes, including any bridge restart, lost connections or
-   instance switch. Ask for explicit approval before confirming; reuse approval
+   addition or reconnection of a profile. Ask for explicit approval before confirming; reuse approval
    already given for this same current plan. Do not volunteer internal paths
    or policy quotes unless requested or required by the host. Tokens and
    `confirmed` arguments do not prove consent; keep client confirmation enabled.
@@ -33,8 +33,8 @@ setup and pairing do not grant tab access.
    never silently use another tab.
 
 If the app closes during pairing, prepare a new request; preserve existing
-profiles. Switching instances activates new credentials only after successful
-pairing; failure or cancellation keeps the old profile. Cancel through
+profiles. Successful pairing adds or reconnects the requested profile. Other
+profiles stay configured. Cancel through
 `cancel_browser_setup` with the request ID. Tab grants, Write and session
 approvals never transfer. Report native-host registration permission failures;
 an existing bridge does not prove a clean installation succeeded.

@@ -1,7 +1,7 @@
 import { toolCatalog } from '../../helper/src/catalog.mjs';
 // Copyright (c) 2026 Vitalii Shkrobatskyi; SPDX-License-Identifier: GPL-3.0-only
 import assert from 'node:assert/strict';
-import { checkProfileSwitch } from './check-profile-switch.mjs';
+import { checkMultiProfile, syntheticSharedTab } from './check-multi-profile.mjs';
 import { mkdtemp, readFile, readdir, lstat, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -121,6 +121,7 @@ try {
         if (message.credentialId === credential.credentialId) {
           if (message.request.tool === 'pair') result = approved ? { status: 'approved' } : { status: 'pending', code: 'A1B2C3D4' };
           else if (message.request.tool === 'list-tools') result = { tools: ['read_page_context', 'read_target_context'] };
+          else if (approved && message.request.tool === 'list_shared_tabs') result = { tabs: [syntheticSharedTab()] };
           else if (approved && ['read_page_context', 'read_target_context'].includes(message.request.tool)) result = { context: `Synthetic ${browser} installed-copy context` };
           else if (approved) result = { status: 'rejected', error: 'approval-denied' };
         }
@@ -140,13 +141,14 @@ try {
       };
       assert.equal((await waitFor('pending')).code, 'A1B2C3D4'); approved = true;
       assert.equal((await waitFor('approved')).code, undefined);
-      assert.equal((await call('read_page_context', { connectionId: 'synthetic_connection_001' })).context, `Synthetic ${browser} installed-copy context`);
-      assert.equal((await call('read_target_context', { connectionId: 'synthetic_connection_001', target: { role: 'button', name: 'Next' } })).context, `Synthetic ${browser} installed-copy context`);
-      const rejection = await call('click_element', { connectionId: 'synthetic_connection_001', snapshotId: randomUUID(), elementRef: randomUUID(), operationId: randomUUID() });
+      const [{ connectionId }] = (await call('list_shared_tabs', {})).tabs;
+      assert.equal((await call('read_page_context', { connectionId })).context, `Synthetic ${browser} installed-copy context`);
+      assert.equal((await call('read_target_context', { connectionId, target: { role: 'button', name: 'Next' } })).context, `Synthetic ${browser} installed-copy context`);
+      const rejection = await call('click_element', { connectionId, snapshotId: randomUUID(), elementRef: randomUUID(), operationId: randomUUID() });
       assert.equal(rejection.error, 'approval-denied');
       const { profileStore } = await from('helper/src/profile-store.mjs');
-      await checkProfileSwitch({ call, config, browser, extensionId, profiles: profileStore(browser, join(state, 'claude/profiles')), connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
-      results.push({ browser, browserPrefixedTools: true, cleanIsolatedSetup: true, instanceSwitchAndCancellation: true, chatgptProfileUntouched: true, syntheticPairingReadWriteDenial: true });
+      await checkMultiProfile({ call, config, browser, extensionId, profiles: profileStore(browser, join(state, 'claude/profiles')), connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
+      results.push({ browser, browserPrefixedTools: true, cleanIsolatedSetup: true, multiProfileAndCancellation: true, chatgptProfileUntouched: true, syntheticPairingReadWriteDenial: true });
     } finally {
       await client?.close().catch(() => {}); native?.destroy();
       if (config) await stopOwnedBroker(config);
