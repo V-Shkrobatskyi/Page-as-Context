@@ -30,6 +30,11 @@ store publication timestamps. Later store rollout dates must be recorded separat
 
 ## Version changes
 
+### 2.2.9 — unreleased
+
+- Support simultaneous connections to multiple Chrome or Firefox profiles in Native Messaging plugins. Tab discovery combines authorized tabs from reachable profiles, and reads and writes stay with the profile that granted access.
+- Set the extension source version to 2.2.9, all five native AI-app package source versions to 1.2.9, and the shared helper to 0.2.6.
+
 ### 2.2.8 — unreleased
 
 - Restore capture and preview on Firefox Android by guarding the unavailable keyboard commands API during background startup and skipping its unsupported managed storage API while retaining personal data controls and desktop policy enforcement. Show the desktop-only MCP button as disabled on Android and enable selected-element capture and preview while keeping file saving unavailable.

@@ -1,6 +1,6 @@
 # Privacy policy for Page as Context
 
-Last updated: 2026-11-22. Applies to version 2.2.8.
+Last updated: 2026-12-09. Applies to version 2.2.9.
 
 ## Purpose and local processing
 
