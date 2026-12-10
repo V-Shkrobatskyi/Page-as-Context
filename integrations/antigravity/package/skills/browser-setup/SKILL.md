@@ -18,9 +18,8 @@ or approve access. Setup does not grant access to any tab.
    Gecko ID, not its `moz-extension` URL UUID. If all three values were supplied,
    continue directly to preparation in the same response.
 3. Call `prepare_browser_setup` with `instanceId` and `extensionId`. Briefly
-   explain the actual changes and ask the user to approve them. For an instance
-   switch, for example: "Switch this client's connection to this Firefox instance?
-   After pairing, grant tab access again." Include any bridge restart or loss of
+   explain the actual changes and ask the user to approve them. When adding a profile, explain
+   that it joins the existing profiles after pairing. Include any bridge restart or loss of
    active connections reported by the plan. Keep the explanation focused on the
    user's connection; do not volunteer skill paths, internal instructions or
    policy quotations unless requested or required by the host environment.
@@ -44,13 +43,11 @@ or approve access. Setup does not grant access to any tab.
    user to choose Read or Write; never silently use another tab.
 
 
-If the app closes during pairing, start a new prepared request. Keep the
-existing profile; never reset or overwrite it automatically. To switch instances,
-prepare setup with the requested instance ID, explain the returned reason and
-previous instance, and obtain explicit confirmation. New credentials are activated
-only after successful code pairing; failure or cancellation keeps the old profile.
+If the app closes during pairing, prepare a new request. To add or reconnect a
+profile, prepare setup with its instance ID and explain the returned changes.
+Approval activates credentials for that profile. Other profiles stay configured.
 Use `cancel_browser_setup` with the request ID to cancel a prepared or pending
-setup. A switch does not transfer tab grants, Write or session approvals.
+setup. Tab grants, Write and session approvals stay with their original profile.
 
 This workflow uses standard local MCP tools, not installation hooks. It needs
 local file permissions for browser native-host registration. Report permission

@@ -119,9 +119,9 @@ and, when needed, **Test MCP output** before sharing sensitive pages.
 - Restarting only the AI app can reuse pairing. In Automatic, an existing
   unexpired sharing choice can return as validated Read with fresh IDs.
   Write and session approvals are not restored; explicitly grant Write again.
-- To switch browser instances, provide the new setup info and complete a reviewed
-  setup and fresh code pairing. Failure/cancellation preserves the previous
-  profile; access does not transfer to the new instance.
+- To add another browser profile, provide its setup info and approve code pairing
+  in that profile. The plugin can discover allowed tabs across the paired
+  profiles of each browser. Choose Read or Write separately in each tab.
 
 ## Stop or revoke access
 

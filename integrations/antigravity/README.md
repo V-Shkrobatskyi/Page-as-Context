@@ -52,7 +52,7 @@ BUNDLE='/absolute/path/to/extracted/bundle'
 Checks verify inventory hashes, manifest identity, both MCP definitions, invalid
 browser rejection, execution with paths containing spaces, initialization,
 explicit setup confirmation, synthetic pairing/read/write denial, shared leases,
-instance switching, cancellation and isolated uninstall. They use temporary
+multiple browser profiles, pairing cancellation and isolated uninstall. They use temporary
 state and synthetic native endpoints; no real browser registrations are written.
 The reused staging utility's temporary `chatgpt/releases/` location is only a
 package test fixture; real Antigravity credentials use `antigravity/profiles/`.

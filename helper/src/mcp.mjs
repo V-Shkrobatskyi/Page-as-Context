@@ -5,6 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import { MCP_INSTRUCTIONS, toolCatalog, validateToolArguments, toolResult, WRITE_TOOL_ACTIONS } from './catalog.mjs';
 import { managedClient } from './managed-client.mjs';
+import { BROWSER_PROFILE_INSTRUCTIONS } from './package-client.mjs';
 
 // Deliberately content-free. Production tools are gated on the two-browser spike.
 export const probeTool = {
@@ -19,6 +20,7 @@ export async function serveMcp(config, credential, input = process.stdin, output
   const server = new Server({ name: spike ? 'page-as-context-transport-spike' : 'page-as-context', title: 'Page as Context', version: options.version ?? '0.2.0' }, { capabilities: { tools: { listChanged: true } },
     instructions: spike ? 'Development transport probe only. No page capture or interaction capabilities are available.' :
       MCP_INSTRUCTIONS +
+        (options.setup ? ` ${BROWSER_PROFILE_INSTRUCTIONS}` : '') +
         (options.setupInstructions ? ` ${options.setupInstructions}` : '') });
   const tools = toolCatalog();
   server.setRequestHandler(ListToolsRequestSchema, async () => {

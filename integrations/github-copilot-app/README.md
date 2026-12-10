@@ -47,7 +47,7 @@ artifact into a temporary path with spaces, verifies inventory and fixed manifes
 contracts, and launches MCP using the packaged configuration without global Node.
 Production checks reuse the shared installed-package scenarios for Chrome and
 Firefox: explicit confirmation, synthetic pairing/read/denied write, revocation,
-shared leases, browser instance switching/cancellation and isolated uninstall.
+shared leases, multiple browser profiles and pairing cancellation and isolated uninstall.
 Only temporary native manifests and state are used. This is not Copilot app
 loader or live browser acceptance. The shared checker's staging directory name
 is historically `chatgpt` but is temporary; runtime credentials are independently

@@ -1,7 +1,7 @@
 import { toolCatalog } from '../../helper/src/catalog.mjs';
 // Copyright (c) 2026 Vitalii Shkrobatskyi; SPDX-License-Identifier: GPL-3.0-only
 import assert from 'node:assert/strict';
-import { checkProfileSwitch } from './check-profile-switch.mjs';
+import { checkMultiProfile, syntheticSharedTab } from './check-multi-profile.mjs';
 import { mkdtemp, mkdir, rm, readFile, readdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -122,6 +122,7 @@ try {
     if (message.request.tool === 'pair') result = pairingApproved ? { status: 'approved' } : { status: 'pending', code: 'A1B2C3D4' };
     else if (message.request.tool === 'list-tools') result = { tools: ['get_connection_status', 'read_page_context', 'read_target_context', 'write_elements'] };
     else if (!granted) result = { error: 'request-rejected' };
+    else if (message.request.tool === 'list_shared_tabs') result = { tabs: [syntheticSharedTab()] };
     else if (message.request.tool === 'read_target_context') result = { target: { outcome: 'found' }, context: 'Synthetic targeted context' };
     else if (message.request.tool === 'read_page_context') result = { connectionId: 'synthetic_connection_001', context: 'Synthetic installed-package context', warnings: [], partial: false };
     else result = { status: 'rejected', error: 'approval-denied' };
@@ -146,29 +147,32 @@ try {
   const packageTools = (await from(plugin, 'helper/src/catalog.mjs')).toolCatalog();
   const hasBatch = packageTools.some(tool => tool.name === 'write_elements');
   assert.ok(packageTools.some(tool => tool.name === 'read_target_context'));
-  const targeted = await client.callTool({ name: 'read_target_context', arguments: { connectionId: 'synthetic_connection_001', target: { role: 'button', name: 'Next' }, group: { role: 'form', name: 'Profile' }, context: 'group' } });
+  const discovery = await call('list_shared_tabs', {});
+  const [{ connectionId }] = discovery.tabs;
+  const targeted = await client.callTool({ name: 'read_target_context', arguments: { connectionId, target: { role: 'button', name: 'Next' }, group: { role: 'form', name: 'Profile' }, context: 'group' } });
   assert.equal(JSON.parse(targeted.content[0].text).target.outcome, 'found');
   if (hasBatch) {
     assert.ok((await client.listTools()).tools.some(tool => tool.name === 'write_elements'), 'The packaged server must advertise the grouped write tool.');
     const denied = await client.callTool({ name: 'write_elements', arguments: {
-      connectionId: 'synthetic_connection_001', snapshotId: randomUUID(), operationId: randomUUID(),
+      connectionId, snapshotId: randomUUID(), operationId: randomUUID(),
       actions: [{ action: 'fill', elementRef: randomUUID(), text: 'Synthetic package check' }],
     } });
     assert.equal(JSON.parse(denied.content[0].text).error, 'approval-denied');
   }
-  const read = value => value.callTool({ name: 'read_page_context', arguments: { connectionId: 'synthetic_connection_001' } });
+  const read = value => value.callTool({ name: 'read_page_context', arguments: { connectionId } });
   assert.equal(JSON.parse((await read(client)).content[0].text).context, 'Synthetic installed-package context');
   second = await connect(); await second.listTools();
   await client.close(); client = undefined;
   assert.equal(JSON.parse((await read(second)).content[0].text).context, 'Synthetic installed-package context');
-  const rejected = await second.callTool({ name: 'click_element', arguments: { connectionId: 'synthetic_connection_001', snapshotId: randomUUID(), elementRef: randomUUID(), operationId: randomUUID() } });
+  const rejected = await second.callTool({ name: 'click_element', arguments: { connectionId, snapshotId: randomUUID(), elementRef: randomUUID(), operationId: randomUUID() } });
   assert.equal(JSON.parse(rejected.content[0].text).error, 'approval-denied');
   await disconnectClient(config, credential);
   const revoked = await read(second);
   assert.equal(revoked.isError, true);
+  granted = true;
   const { profileStore } = await from(plugin, 'helper/src/profile-store.mjs');
-  const switchCall = async (name, args) => JSON.parse((await second.callTool({ name, arguments: args })).content[0].text);
-  await checkProfileSwitch({ call: switchCall, config, browser, extensionId, profiles: profileStore(browser, join(state, `${clientKind}/profiles`)), connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
+  const callFromSecond = async (name, args) => JSON.parse((await second.callTool({ name, arguments: args })).content[0].text);
+  await checkMultiProfile({ call: callFromSecond, config, browser, extensionId, profiles: profileStore(browser, join(state, `${clientKind}/profiles`)), connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
   await second.close(); second = undefined; stop(); native.destroy(); native = undefined;
   // Stop only this authenticated synthetic broker before uninstalling this isolated fixture.
   process.kill((await brokerReady(config)).pid, 'SIGTERM');
@@ -181,7 +185,7 @@ try {
     installedCopy: true, globalNodeRequired: false, setupAppRequired: false, tools: packageTools.length + 5, setupStatusWithoutInstallation: true,
     groupedWriteDiscovery: hasBatch, groupedWriteDenied: hasBatch,
     explicitSetupConfirmation: true, cleanInstallViaMcp: true, syntheticPairingCodeAndApproval: true, unconfiguredReadRejected: true, syntheticRead: true,
-    sharedSessionPreserved: true, instanceSwitchAndCancellation: true, syntheticWriteDenied: true, scopedDisconnect: true, isolatedUninstall: true,
+    sharedSessionPreserved: true, multiProfileAndCancellation: true, syntheticWriteDenied: true, scopedDisconnect: true, isolatedUninstall: true,
     limitation: 'SDK and synthetic native endpoint only; actual AI-client/plugin browser approval acceptance is separate.' }, null, 2));
 } finally {
   await client?.close().catch(() => {}); await second?.close().catch(() => {}); native?.destroy();

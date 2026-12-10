@@ -18,20 +18,24 @@ import { brokerReady } from '../src/startup.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { toolCatalog } from '../src/catalog.mjs';
+import { browserSetup } from '../src/browser-setup.mjs';
+import { packageClient } from '../src/package-client.mjs';
+import { profileStore } from '../src/profile-store.mjs';
+import { checkMultiProfile, syntheticSharedTab } from '../../scripts/mcp/check-multi-profile.mjs';
 
 const caller = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/';
 const instanceId = 'synthetic_instance_001';
 const credentialId = 'synthetic_credential_001';
 const credentialSecret = secret();
-async function fixture(t, options) {
+async function fixture(t, options, callers = [caller]) {
   const directory = await mkdtemp(join(tmpdir(), 'pac-mcp-')); await chmod(directory, 0o700);
-  const config = { protocol: PROTOCOL, directory, socket: join(directory, 'broker.sock'), installationId: secret(), hostSecret: secret(), callers: [caller] };
+  const config = { protocol: PROTOCOL, directory, socket: join(directory, 'broker.sock'), installationId: secret(), hostSecret: secret(), callers };
   await createPrivateJson(join(directory, 'config.json'), config);
   const broker = await startBroker(config, options);
   t.after(async () => { await broker.close(); await rm(directory, { recursive: true, force: true }); });
   return config;
 }
-async function endpoint(t, config, instance = instanceId, { browser = 'chrome', answer } = {}) {
+async function endpoint(t, config, instance = instanceId, { browser = 'chrome', nativeCaller = caller, answer } = {}) {
   const socket = await connectSocket(config.socket);
   let resolveReady;
   const ready = new Promise(resolve => { resolveReady = resolve; });
@@ -49,7 +53,7 @@ async function endpoint(t, config, instance = instanceId, { browser = 'chrome', 
     for (const chunk of resultChunks(message.id, result)) writeFrame(socket, chunk);
   }, () => socket.destroy());
   t.after(() => { stop(); socket.destroy(); });
-  writeFrame(socket, { type: 'hello', protocol: PROTOCOL, role: 'native', instanceId: instance, browser, caller, secret: config.hostSecret });
+  writeFrame(socket, { type: 'hello', protocol: PROTOCOL, role: 'native', instanceId: instance, browser, caller: nativeCaller, secret: config.hostSecret });
   await ready; return socket;
 }
 const credential = (instance = instanceId) => ({ protocol: PROTOCOL, instanceId: instance, browser: 'chrome', credentialId, secret: credentialSecret });
@@ -85,6 +89,37 @@ test('broker round trip isolates instance routes, rejects credentials at the bro
   await assert.rejects(other.request({ arguments: { nonce: 'synthetic_nonce_002' } }), /not-connected/u);
   const invalid = await bridgeClient(config, { ...credential(), secret: secret() }); t.after(() => invalid.close());
   assert.deepEqual(await invalid.request({ arguments: { nonce: 'synthetic_nonce_003' } }), { ok: false });
+});
+for (const browser of ['chrome', 'firefox']) test(`plugin helper adds a second ${browser} profile through the native broker`, async t => {
+  const extensionId = browser === 'chrome' ? 'a'.repeat(32) : 'page-as-context@example.test';
+  const nativeCaller = browser === 'chrome' ? caller : extensionId;
+  const config = await fixture(t, undefined, [nativeCaller]);
+  const profileDirectory = join(config.directory, 'client/profiles');
+  const profiles = profileStore(browser, profileDirectory);
+  const original = await profiles.stage(randomUUID());
+  await profiles.activate(original, null);
+  await endpoint(t, config, original.instanceId, {
+    browser, nativeCaller,
+    answer(message, socket) {
+      const { tool, arguments: args } = message.request;
+      const tab = syntheticSharedTab();
+      const allowed = message.credentialId === original.credentialId && message.credentialSecret === original.secret;
+      const result = allowed && tool === 'list_shared_tabs' ? { tabs: [tab] }
+        : allowed && tool === 'read_page_context' && args.connectionId === tab.connectionId ? { context: 'Original profile' }
+          : { error: 'request-rejected' };
+      for (const chunk of resultChunks(message.id, result)) writeFrame(socket, chunk);
+    },
+  });
+  const bridge = packageClient(browser, config.directory, profileDirectory);
+  const setup = browserSetup({ browser, directory: config.directory, profileDirectory, clientName: 'Synthetic client',
+    onActivated: () => bridge.refresh(), dependencies: { inspectNative: async () => ({ config }) } });
+  try {
+    const call = (tool, args) => setup.tools.some(item => item.name === tool) ? setup.call(tool, args) : bridge.request({ tool, arguments: args });
+    await checkMultiProfile({ call, config, browser, extensionId, profiles, connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
+    const { tabs, unavailableProfiles } = await bridge.request({ tool: 'list_shared_tabs' });
+    assert.deepEqual(tabs.map(tab => tab.instanceId), [original.instanceId]);
+    assert.equal(unavailableProfiles.length, 1);
+  } finally { await setup.close(); bridge.close(); }
 });
 test('disconnect drops pending requests and timeout cancels a stalled endpoint', async t => {
   const config = await fixture(t, { requestTimeout: 50 }); const native = await endpoint(t, config, instanceId, { answer: false });
