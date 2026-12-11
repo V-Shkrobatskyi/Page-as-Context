@@ -8,7 +8,11 @@ export const MAX_RESULT = 4 * 1024 * 1024;
 const little = endianness() === 'LE';
 const decode = new TextDecoder('utf-8', { fatal: true });
 
-/** Native Messaging and internal IPC use bounded, native-endian length framing. */
+/**
+ * Native Messaging and internal IPC use bounded, native-endian length framing.
+ * @param {unknown} value
+ * @param {number} [limit]
+ */
 export function encode(value, limit = MAX_FRAME) {
   const payload = Buffer.from(JSON.stringify(value), 'utf8');
   if (!payload.length || payload.length > limit) throw new Error('frame-limit');
@@ -17,8 +21,18 @@ export function encode(value, limit = MAX_FRAME) {
   return Buffer.concat([header, payload]);
 }
 
+/**
+ * @param {import('node:stream').Readable} stream
+ * @param {(value: ReturnType<typeof JSON.parse>) => void} receive
+ * @param {(error: Error) => void} fail
+ * @param {{ limit?: number, timeout?: number }} [options]
+ */
 export function readFrames(stream, receive, fail, { limit = MAX_FRAME, timeout = 10_000 } = {}) {
-  let buffer = Buffer.alloc(0), expected, timer, stopped = false;
+  /** @type {number | undefined} */
+  let expected;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  let buffer = Buffer.alloc(0), stopped = false;
   const stop = () => {
     if (stopped) return;
     stopped = true; clearTimeout(timer); buffer = Buffer.alloc(0);
@@ -26,6 +40,7 @@ export function readFrames(stream, receive, fail, { limit = MAX_FRAME, timeout =
   };
   const error = () => { if (stopped) return; stop(); fail(new Error('invalid-frame')); };
   const end = () => { if (buffer.length || expected !== undefined) error(); else stop(); };
+  /** @param {Buffer} chunk */
   function data(chunk) {
     if (stopped) return;
     try {
@@ -53,12 +68,20 @@ export function readFrames(stream, receive, fail, { limit = MAX_FRAME, timeout =
   return stop;
 }
 
+/**
+ * @param {import('node:stream').Writable} stream
+ * @param {unknown} value
+ */
 export function writeFrame(stream, value) {
   if (stream.destroyed || stream.writableLength > MAX_RESULT) throw new Error('backpressure-limit');
   stream.write(encode(value));
 }
 
-/** Ordered chunks bound both total memory and the number of in-flight assemblies. */
+/**
+ * Ordered chunks bound both total memory and the number of in-flight assemblies.
+ * @param {string} id
+ * @param {unknown} value
+ */
 export function resultChunks(id, value) {
   const bytes = Buffer.from(JSON.stringify(value));
   if (bytes.length > MAX_RESULT) throw new Error('response-limit');
@@ -68,17 +91,25 @@ export function resultChunks(id, value) {
 }
 
 export function createAssembly() {
-  let next = 0, total, bytes = 0, chunks = [];
-  return message => {
-    if (!Number.isInteger(message.index) || message.index !== next || !Number.isInteger(message.total) || message.total < 1 || message.total > 64 ||
-      total !== undefined && message.total !== total || typeof message.data !== 'string' || message.data.length > 90_000 ||
-      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(message.data)) throw new Error('invalid-chunk');
-    total = message.total; next++;
-    const chunk = Buffer.from(message.data, 'base64'); bytes += chunk.length;
+  /** @type {number | undefined} */
+  let total;
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let next = 0, bytes = 0;
+  /** @param {unknown} message */
+  function append(message) {
+    if (!message || typeof message !== 'object' || !('index' in message) || !('total' in message) || !('data' in message)) throw new Error('invalid-chunk');
+    const { index, total: count, data } = message;
+    if (index !== next || typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 64 ||
+      total !== undefined && count !== total || typeof data !== 'string' || data.length > 90_000 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(data)) throw new Error('invalid-chunk');
+    total = count; next++;
+    const chunk = Buffer.from(data, 'base64'); bytes += chunk.length;
     if (bytes > MAX_RESULT || next > total) throw new Error('response-limit');
     chunks.push(chunk);
     if (next !== total) return undefined;
-    const value = JSON.parse(decode.decode(Buffer.concat(chunks))); chunks = [];
+    const value = JSON.parse(decode.decode(Buffer.concat(chunks))); chunks.length = 0;
     return value;
-  };
+  }
+  return append;
 }

@@ -29,7 +29,7 @@ vi.mock('wxt/browser', () => ({ browser: {
   },
 } }));
 function state(enabled: boolean) {
-  return { ok: true, revision: String(enabled), locked: false, testAllowed: true, copyAllowed: true, saveAllowed: true,
+  return { ok: true, revision: String(enabled), locked: false, testAllowed: true, copyAllowed: true, saveAllowed: true, paused: false, httpClipboardAllowed: true,
     settings: { enabled, mode: 'read-only', inherit: true, hfs: { enabled: true, endpoint: 'http://127.0.0.1:39861' } }, allowedModes: ['read-only', 'read-write'], sessionApprovalAllowed: false,
     locks: {}, allowedFormats: ['semantic-text'], allowedCompression: ['compact'], requiredBuiltinFilters: [], managedRuleCount: 0,
     transport: 'disconnected', browser: 'chrome', instanceId: 'synthetic-instance',
@@ -415,12 +415,23 @@ it('disables HTTP copy when clipboard export is blocked by policy', async () => 
   expect([...document.querySelectorAll<HTMLButtonElement>('#http-clients button')].filter(button => button.textContent?.startsWith('Copy')).every(button => button.disabled)).toBe(true);
 });
 
-it.each([['mac', 'Start HFS.command'], ['win', 'Start HFS.cmd'], ['linux', 'start-hfs.sh']])('downloads only YAML and the launcher for %s', async (os, filename) => {
-  fixture.platform.mockResolvedValue({ os });
-  fixture.send.mockImplementation(async message => message.action === 'hfs-generate' ? { ok: true, content: 'private-provider-secret' } : state(true));
+async function startHfsSetupDownload(content = () => 'private-provider-secret') {
+  fixture.send.mockImplementation(async message => message.action === 'hfs-generate' ? { ok: true, content: content() } : state(true));
   await import('@/entrypoints/mcp/main');
   const download = document.getElementById('hfs-generate') as HTMLButtonElement;
-  await vi.waitFor(() => expect(download.disabled).toBe(false)); download.click();
+  await vi.waitFor(() => expect(download.disabled).toBe(false));
+  download.click();
+  return download;
+}
+
+async function cancelFirstLauncherDownload() {
+  const { DownloadCancelledError } = await import('@/src/download-errors');
+  fixture.save.mockResolvedValueOnce(42).mockRejectedValueOnce(new DownloadCancelledError()).mockResolvedValue(43);
+}
+
+it.each([['mac', 'Start HFS.command'], ['win', 'Start HFS.cmd'], ['linux', 'start-hfs.sh']])('downloads only YAML and the launcher for %s', async (os, filename) => {
+  fixture.platform.mockResolvedValue({ os });
+  const download = await startHfsSetupDownload();
   await vi.waitFor(() => expect(document.getElementById('status')!.textContent).toContain('HFS setup files saved'));
   expect(fixture.save.mock.calls.map(call => call[1])).toEqual(['config.yaml', filename]);
   expect((fixture.save.mock.calls[1]![0] as Blob).type).toBe('application/octet-stream');
@@ -430,12 +441,8 @@ it.each([['mac', 'Start HFS.command'], ['win', 'Start HFS.cmd'], ['linux', 'star
 });
 
 it('retries only a cancelled launcher and never adds a client while downloading', async () => {
-  const { DownloadCancelledError } = await import('@/src/download-errors');
-  fixture.save.mockResolvedValueOnce(42).mockRejectedValueOnce(new DownloadCancelledError()).mockResolvedValue(43);
-  fixture.send.mockImplementation(async message => message.action === 'hfs-generate' ? { ok: true, content: 'private-provider-secret' } : state(true));
-  await import('@/entrypoints/mcp/main');
-  const download = document.getElementById('hfs-generate') as HTMLButtonElement;
-  await vi.waitFor(() => expect(download.disabled).toBe(false)); download.click();
+  await cancelFirstLauncherDownload();
+  const download = await startHfsSetupDownload();
   await vi.waitFor(() => expect(document.getElementById('status')!.textContent).toContain('only the launcher'));
   expect(download.disabled).toBe(false); download.click();
   await vi.waitFor(() => expect(document.getElementById('status')!.textContent).toContain('HFS setup files saved'));
@@ -444,13 +451,9 @@ it('retries only a cancelled launcher and never adds a client while downloading'
 });
 
 it('restarts the YAML download if the provider configuration changes after cancellation', async () => {
-  const { DownloadCancelledError } = await import('@/src/download-errors');
   let content = 'first-provider-config';
-  fixture.save.mockResolvedValueOnce(42).mockRejectedValueOnce(new DownloadCancelledError()).mockResolvedValue(43);
-  fixture.send.mockImplementation(async message => message.action === 'hfs-generate' ? { ok: true, content } : state(true));
-  await import('@/entrypoints/mcp/main');
-  const download = document.getElementById('hfs-generate') as HTMLButtonElement;
-  await vi.waitFor(() => expect(download.disabled).toBe(false)); download.click();
+  await cancelFirstLauncherDownload();
+  const download = await startHfsSetupDownload(() => content);
   await vi.waitFor(() => expect(document.getElementById('status')!.textContent).toContain('only the launcher'));
   content = 'replacement-provider-config'; download.click();
   await vi.waitFor(() => expect(fixture.save).toHaveBeenCalledTimes(4));

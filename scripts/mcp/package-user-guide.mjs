@@ -2,6 +2,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+/**
+ * @param {string} repo
+ * @param {string} integration
+ */
 export async function packageUserGuide(repo, integration) {
   const guide = await readFile(join(repo, 'integrations', integration, 'PACKAGE-README.md'), 'utf8');
   const source = 'https://github.com/V-Shkrobatskyi/Page-as-Context/blob/main';

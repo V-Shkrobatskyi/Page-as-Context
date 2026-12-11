@@ -1,26 +1,22 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { readdir, readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { compressSemanticTree, type SemanticTree } from '@/src/core';
+import { fixtureDirectory, readSemanticFixture } from '@/tests/helpers/fixture-files';
 
-const testDirectory = dirname(fileURLToPath(import.meta.url));
-const fixtureDirectory = resolve(testDirectory, '..', 'fixtures');
 const inputDirectory = resolve(fixtureDirectory, 'compression-input');
 const expectedDirectory = resolve(fixtureDirectory, 'compression-expected');
 
 async function inputTree(scenario: string): Promise<SemanticTree> {
-  return JSON.parse(await readFile(resolve(inputDirectory, `${scenario}.json`), 'utf8')) as SemanticTree;
+  return readSemanticFixture(resolve(inputDirectory, `${scenario}.json`));
 }
 
 async function expectedTree(level: 'detailed' | 'compact', scenario: string): Promise<SemanticTree> {
-  return JSON.parse(
-    await readFile(resolve(expectedDirectory, level, `${scenario}.json`), 'utf8'),
-  ) as SemanticTree;
+  return readSemanticFixture(resolve(expectedDirectory, level, `${scenario}.json`));
 }
 
 async function compressionScenarios(): Promise<string[]> {

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 
+import { POPUP_SETTINGS_KEY, readPopupPreferences } from './popup-settings';
 import { browser, type Browser } from 'wxt/browser';
 import { capturePageContext } from './page-capture';
 import { CAPTURE_ACTIVE_TAB_MESSAGE } from './capture-message';
@@ -63,9 +64,8 @@ export function installKeyboardShortcuts(journal: ReturnType<typeof installDiagn
         const tabId = tab.id;
         const snapshot = await readPolicy();
         assertAction(snapshot.policy, action);
-        const stored = await browser.storage.local.get('popup-settings');
-        const raw = stored['popup-settings'];
-        const preferences = resolvePreferences(snapshot.policy, raw && typeof raw === 'object' ? raw : {});
+        const stored = await browser.storage.local.get(POPUP_SETTINGS_KEY);
+        const preferences = resolvePreferences(snapshot.policy, readPopupPreferences(stored[POPUP_SETTINGS_KEY]));
         const context = { ...preferences, policyRevision: snapshot.revision };
         await checkPolicy(action, context);
         if (!await permission) throw new ShortcutError('Download permission was not granted. Use Save to file to try again.');

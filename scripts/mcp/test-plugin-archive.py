@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('plugin_archive', Path(__file__).with_name('plugin-archive.py'))
+if spec is None or spec.loader is None:
+    raise ImportError("Could not load plugin-archive.py")
 archive = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(archive)
 

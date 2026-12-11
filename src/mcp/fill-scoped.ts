@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 import type { SemanticNode, SemanticTree } from '../core/model';
+import { collectSemanticNodes } from './semantic-nodes';
 
 export const SCOPE_MAX_BYTES = 16 * 1024;
 const BASELINE_MAX_BYTES = 512 * 1024;
@@ -23,11 +24,6 @@ export function boundedScopeTree(tree: SemanticTree): SemanticTree | undefined {
   }
   return tree;
 }
-const nodes = (tree: SemanticTree) => {
-  const result: SemanticNode[] = [], stack = [tree.root];
-  while (stack.length) { const node = stack.pop()!; result.push(node); stack.push(...node.children); }
-  return result;
-};
 const region = (node: SemanticNode) => ['alert', 'status'].includes(node.role);
 const regionRoots = (tree: SemanticTree) => {
   const result: SemanticNode[] = [], stack = [tree.root];
@@ -52,9 +48,9 @@ export function projectFillScope(after: SemanticTree, request: FillScopeRequest)
   const before = request.before;
   if (!before || !boundedScopeTree(after)) return fallback('comparison-unavailable-or-limit');
   if (before.sourceUrl !== after.sourceUrl || before.title !== after.title) return fallback('document-changed');
-  const previous = nodes(before).filter(node => node.actionRef === request.elementRef);
+  const previous = collectSemanticNodes(before.root).filter(node => node.actionRef === request.elementRef);
   if (previous.length !== 1 || !previous[0]!.captureIdentity) return fallback('target-identity-unavailable');
-  const old = previous[0]!, matches = nodes(after).filter(node => node.captureIdentity === old.captureIdentity);
+  const old = previous[0]!, matches = collectSemanticNodes(after.root).filter(node => node.captureIdentity === old.captureIdentity);
   if (matches.length !== 1) return fallback('target-replaced-or-filtered');
   if (!matches[0]!.actionRef) return fallback('target-filtered');
   const target = matches[0]!;
@@ -73,7 +69,7 @@ export function projectFillScope(after: SemanticTree, request: FillScopeRequest)
   }
   const removed = [...remaining.values()].some(count => count > 0);
   // A region can contain the target; avoid duplicating its reference in that case.
-  if (changed.some(node => nodes({ ...after, root: node }).includes(target))) return fallback('overlapping-related-region');
+  if (changed.some(node => collectSemanticNodes(node).includes(target))) return fallback('overlapping-related-region');
   return { tree: { ...after, root: { role: 'group', name: 'Filled field and changed status regions (limited page context)', children: [target, ...changed] } },
     scope: { ...scope, kind: 'scoped', omitted: 'rest-of-page', parentTag: request.parentTag, parentSummaryOnly: true,
       ...(removed ? { relatedRegionRemoved: true } : {}) } };

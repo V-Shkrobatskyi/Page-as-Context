@@ -7,7 +7,7 @@ import { nativeHost } from './native.mjs';
 try {
   const config = await configuration(process.argv[2]);
   const caller = process.argv[process.argv.length - 1];
-  if (!config.callers.includes(caller)) throw new Error('unknown-caller');
+  if (caller === undefined || !config.callers.includes(caller)) throw new Error('unknown-caller');
   await ensureBroker(config);
   await nativeHost(config, caller);
 } catch {

@@ -4,40 +4,14 @@
 import type { ExportPresentation } from '../contracts';
 import { renderAgentHeader } from './agent-header';
 import { renderExportAttribution } from './attribution';
-import { createEncodingCounter } from './maximum-cost';
-import type { NodeStates, SemanticNode, SemanticTree, SerializedContext } from '..';
+import type { SemanticNode, SemanticTree } from '../model';
+import { renderNodeAttributes, textTreeSerializer } from './text-tree';
 
-const STATE_ORDER: readonly (keyof NodeStates)[] = [
-  'checked', 'selected', 'expanded', 'disabled', 'required', 'focusable', 'readOnly', 'focused',
-];
-
-/** Serializes an already-transformed semantic tree into stable, escaped Markdown. */
-export function serializeMarkdown(tree: SemanticTree, attribution = renderExportAttribution(), options: ExportPresentation = {}): SerializedContext {
-  const lines: string[] = [];
-  render(tree, lines, undefined, attribution, options);
-  const content = `${lines.join('\n')}\n`;
-  return { format: 'markdown', content, characterCount: content.length };
-}
-
-/** Counts characters and estimates cost together without retaining tree lines. */
-export function measureMarkdownEncoding(tree: SemanticTree, attribution = renderExportAttribution(), options: ExportPresentation = {}): { characters: number; cost: number } {
-  const counter = createEncodingCounter();
-  const characters = render(tree, undefined, counter.add, attribution, options);
-  return { characters, cost: counter.total() };
-}
-
-/** Measures the exact same output without accumulating tree lines or a full string. */
-export function countMarkdownCharacters(tree: SemanticTree, attribution = renderExportAttribution(), options: ExportPresentation = {}): number {
-  return render(tree, undefined, undefined, attribution, options);
-}
-
-function render(tree: SemanticTree, lines?: string[], measure?: (line: string) => void, attribution = renderExportAttribution(), options: ExportPresentation = {}): number {
-  const headers = lines ?? [];
-  renderMarkdownHeader(tree, headers, attribution, options);
-  for (const line of headers) measure?.(line);
-  const headerCount = headers.reduce((count, line) => count + line.length + 1, 0);
-  return headerCount + renderNode(tree.root, 0, lines, measure);
-}
+export const {
+  serialize: serializeMarkdown,
+  countCharacters: countMarkdownCharacters,
+  measureEncoding: measureMarkdownEncoding,
+} = textTreeSerializer('markdown', renderMarkdownHeader, renderNode);
 
 export function renderMarkdownHeader(tree: SemanticTree, lines: string[], attribution = renderExportAttribution(), options: ExportPresentation = {}): void {
   if (renderAgentHeader(tree, lines, options, true)) return;
@@ -54,36 +28,15 @@ export function renderMarkdownHeader(tree: SemanticTree, lines: string[], attrib
   lines.push(attribution, '');
 }
 
-function renderNode(node: SemanticNode, depth: number, lines?: string[], measure?: (line: string) => void): number {
-  const attributes: string[] = [];
-  if (node.actionRef !== undefined) attributes.push(`ref=${code(node.actionRef)}`);
-  if (node.placeholder !== undefined) attributes.push(`placeholder=${code(node.placeholder)}`);
-  if (node.description !== undefined) attributes.push(`description=${code(node.description)}`);
-  if (node.errorMessage !== undefined) attributes.push(`errorMessage=${code(node.errorMessage)}`);
-  if (node.value !== undefined) attributes.push(`value=${code(node.value)}`);
-  for (const state of STATE_ORDER) {
-    const value = node.states?.[state];
-    if (value !== undefined) attributes.push(`${state === 'readOnly' ? 'readonly' : state}=${value}`);
-  }
-  if (node.level !== undefined) attributes.push(`level=${node.level}`);
-  if (node.href !== undefined) attributes.push(`href=${code(node.href)}`);
-
+function renderNode(node: SemanticNode): string {
+  const attributes = renderNodeAttributes(node, code);
   const label = node.name === undefined ? '' : ` — ${escapeText(node.name)}`;
   const detail = attributes.length === 0 ? '' : ` (${attributes.join(', ')})`;
-  const line = `${'  '.repeat(depth)}- **${escapeRole(node.role)}**${label}${detail}`;
-  lines?.push(line);
-  measure?.(line);
-  let characterCount = line.length + 1;
-  for (const child of node.children) characterCount += renderNode(child, depth + 1, lines, measure);
-  return characterCount;
-}
-
-function escapeRole(value: string): string {
-  return escapeText(value);
+  return `- **${escapeText(node.role)}**${label}${detail}`;
 }
 
 function escapeText(value: string): string {
-  return value.replace(/[\\`*_{}\[\]()<>#+\-.!|]/gu, '\\$&').replace(/\r?\n/gu, ' ');
+  return value.replace(/[\\`*_{}[\]()<>#+\-.!|]/gu, '\\$&').replace(/\r?\n/gu, ' ');
 }
 
 function code(value: string): string {

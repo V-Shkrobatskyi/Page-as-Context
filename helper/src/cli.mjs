@@ -2,14 +2,13 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 import { parseArgs } from 'node:util';
-import { configuration, defaultDirectory, privateJson } from './security.mjs';
+import { configuration, createPrivateJson, defaultDirectory, isFileError, privateJson, PROTOCOL, secret } from './security.mjs';
 import { startBroker } from './broker.mjs';
 import { install, uninstall } from './install.mjs';
 import { serveMcp } from './mcp.mjs';
 import { validateCredential } from './client.mjs';
 import { pairClient } from './pairing.mjs';
 import { randomUUID } from 'node:crypto';
-import { secret, PROTOCOL, createPrivateJson } from './security.mjs';
 import { ensureBroker, brokerReady } from './startup.mjs';
 
 try {
@@ -40,16 +39,20 @@ try {
       await brokerReady(config);
       process.stderr.write('Private configuration and broker socket available. Browser registration still requires a live probe.\n');
     } else if (command === 'pair') {
-      if (!values.credential || !values.instance || !['chrome', 'firefox'].includes(values.browser)) throw new Error('credential-file-required');
+      const { browser, credential: credentialPath, instance } = values;
+      if (!credentialPath || !instance || browser !== 'chrome' && browser !== 'firefox') throw new Error('credential-file-required');
+      /** @type {unknown} */
       let credential;
-      try { credential = await privateJson(values.credential); }
+      try { credential = await privateJson(credentialPath); }
       catch (error) {
-        if (error.code !== 'ENOENT') throw error;
-        credential = { protocol: PROTOCOL, browser: values.browser, instanceId: values.instance, credentialId: randomUUID(), secret: secret() };
-        await createPrivateJson(values.credential, credential);
+        if (!isFileError(error, 'ENOENT')) throw error;
+        const candidate = { protocol: PROTOCOL, browser, instanceId: instance, credentialId: randomUUID(), secret: secret() };
+        validateCredential(candidate);
+        await createPrivateJson(credentialPath, candidate);
+        credential = candidate;
       }
       validateCredential(credential);
-      if (credential.browser !== values.browser || credential.instanceId !== values.instance) throw new Error('credential-target-mismatch');
+      if (credential.browser !== browser || credential.instanceId !== instance) throw new Error('credential-target-mismatch');
       await pairClient(config, credential, { ...(values.name !== undefined ? { name: values.name } : {}), onStatus(result) {
         if (result.status === 'waiting-for-browser') process.stderr.write('Waiting for the selected browser instance. Click Start helper connection in the extension within 60 seconds.\n');
         else if (result.status === 'pending') process.stderr.write(`In MCP settings, click Refresh status, then find Pairing and clients > Pairing requests. Compare code ${result.code} and click Approve pairing within 2 minutes. Keep this command running.\n`);
@@ -62,6 +65,7 @@ try {
   }
 } catch (error) {
   const allowed = new Set(['command-required', 'credential-file-required', 'unknown-command', 'broker-unavailable', 'broker-incompatible', 'broker-runtime-unavailable', 'broker-start-failed', 'broker-start-timeout', 'unsafe-socket', 'runtime-license-required', 'unsafe-directory', 'unsafe-file', 'windows-not-validated', 'installation-already-exists', 'invalid-extension-id', 'extension-id-required', 'invalid-config', 'invalid-credential', 'invalid-client-name', 'credential-target-mismatch', 'not-connected', 'capture-timeout', 'pairing-rejected', 'pairing-code-changed', 'pairing-approval-timeout', 'browser-connection-timeout']);
-  process.stderr.write(`Page as Context helper: ${allowed.has(error.message) ? error.message : 'operation-failed'}.\n`);
+  const message = error instanceof Error && allowed.has(error.message) ? error.message : 'operation-failed';
+  process.stderr.write(`Page as Context helper: ${message}.\n`);
   process.exitCode = 1;
 }

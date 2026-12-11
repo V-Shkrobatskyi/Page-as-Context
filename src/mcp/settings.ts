@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
+import { POPUP_SETTINGS_KEY, readPopupPreferences } from '../popup-settings';
 import { validateHfsSettings, type HfsSettings } from './hfs-settings';
 import { browser } from 'wxt/browser';
 import { readPolicy, captureOptions, type PolicySnapshot } from '../policy/runtime';
@@ -67,7 +68,7 @@ export function validateMcpSettings(raw: unknown): McpSettings {
 
 export async function resolveMcpSettings(draft?: McpSettings) {
   const snapshot = await readPolicy();
-  const stored = await browser.storage.local.get([MCP_SETTINGS_KEY, 'popup-settings', REDACTION_SETTINGS_KEY]);
+  const stored = await browser.storage.local.get([MCP_SETTINGS_KEY, POPUP_SETTINGS_KEY, REDACTION_SETTINGS_KEY]);
   const saved = validateMcpSettings(stored[MCP_SETTINGS_KEY]);
   if (stored[MCP_SETTINGS_KEY] === undefined) {
     const allowed = snapshot.policy.McpAllowedModes ?? [...MCP_MODES];
@@ -79,7 +80,7 @@ export async function resolveMcpSettings(draft?: McpSettings) {
   const nativeAllowed = (policy.McpAllowedTransports ?? ['native', 'hfs']).includes('native');
   const hfsAllowed = (policy.McpAllowedTransports ?? ['native', 'hfs']).includes('hfs') && (!policy.McpHfsEndpoint || settings.hfs?.endpoint === policy.McpHfsEndpoint);
   if (draft && (settings.nativeEnabled !== false && !nativeAllowed || settings.hfs?.enabled && !hfsAllowed)) throw new PolicyError('This MCP transport is disabled by your administrator.');
-  const preferences = resolvePreferences(policy, settings.inherit ? stored['popup-settings'] ?? {} : settings.preferences);
+  const preferences = resolvePreferences(policy, settings.inherit ? readPopupPreferences(stored[POPUP_SETTINGS_KEY]) : settings.preferences);
   const filters = mergeManagedFilters(policy, policy.UserRedactionRulesAllowed === false ? defaultRedactionSettings() :
     stored[REDACTION_SETTINGS_KEY] === undefined ? defaultRedactionSettings() : validateRedactionSettings(stored[REDACTION_SETTINGS_KEY]));
   let data = resolveDataControls(policy, snapshot.dataControls);

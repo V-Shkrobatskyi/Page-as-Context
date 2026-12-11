@@ -210,7 +210,7 @@ describe('Chrome embedded document coordinator', () => {
     const h = harness();
     const original = h.client.sendCommand;
     h.client.sendCommand = (target, method, done, params) => {
-      if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration).includes('getAttribute')) {
+      if (method === 'Runtime.callFunctionOn' && String(params?.functionDeclaration).includes('getAttribute("src")')) {
         done({ result: { value: true } }); return;
       }
       original(target, method, (data, error) => {

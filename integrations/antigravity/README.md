@@ -1,7 +1,7 @@
 # Page as Context for Google Antigravity
 
 For installation, updates and removal, use the [app package guide](PACKAGE-README.md).
-Current source package version: **1.2.9**. Build examples below use that version;
+Current source package version: **2.2.10**. Build examples below use that version;
 dated acceptance records and release notes retain the versions actually tested.
 
 Experimental local plugin for macOS Apple silicon. The initial acceptance target
@@ -24,7 +24,7 @@ locked helper production dependencies:
 ```sh
 node scripts/mcp/build-antigravity-package.mjs \
   --archive /private/tmp/node-v24.10.0-darwin-arm64.tar.gz \
-  --output 'artifacts/mcp/Antigravity 1.2.9 macOS arm64'
+  --output 'artifacts/mcp/Antigravity 2.2.10 macOS arm64'
 ```
 
 Output directories must be new. The shared builder checks the Node archive hash,
@@ -34,7 +34,7 @@ The ZIP contains `bundle/`; the installable plugin is its nested
 `plugins/page-as-context/` directory. The surrounding bundle is an integrity
 wrapper, not an Antigravity marketplace. A README also ships in the plugin.
 Never commit generated packages, runtimes, profiles, credentials or reports with
-private page content. The plugin version is independent of the browser extension.
+private page content. The current plugin version matches the browser extension.
 Changed installed release bytes require a new package version.
 
 ## Verify the distribution

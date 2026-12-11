@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { profileStore } from '../src/profile-store.mjs';
-import { privateDirectory, createPrivateJson, secret } from '../src/security.mjs';
+import { privateDirectory, createPrivateJson, isRecord, secret } from '../src/security.mjs';
 import { packageClient } from '../src/package-client.mjs';
 
+/** @param {import('node:test').TestContext} t */
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'pac-profiles-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -74,27 +75,33 @@ test('rejects symlink directories and files without falling back to another iden
 test('live package client discovers both profiles and pins each operation to its original credential', async t => {
   const { directory, store } = await fixture(t), a = await store.stage(randomUUID()); await store.activate(a, null);
   const tab = { tabRef: randomUUID(), windowRef: randomUUID(), connectionId: randomUUID(), activeInWindow: true, lastFocusedTab: true };
-  const calls = [], bridges = [];
-  const offline = new Set(), revoked = new Set();
+  /** @type {[string, import('../src/client.mjs').BridgeRequest['tool'], import('../src/client.mjs').BridgeRequest['arguments']][]} */
+  const calls = [];
+  /** @type {{ closed: boolean }[]} */
+  const bridges = [];
+  const offline = new Set(), revoked = new Set(), malformed = new Set();
   const writeStarted = Promise.withResolvers(), pendingWrite = Promise.withResolvers();
+  /** @type {NonNullable<Parameters<typeof packageClient>[3]>} */
   const options = {
-    configuration: async () => ({}),
+    configuration: async () => ({ protocol: 1, directory, socket: join(directory, 'broker.sock'), installationId: randomUUID(), hostSecret: secret(), callers: [] }),
     managedClient(_config, credential) {
       const bridge = {
         closed: false,
         onToolsChanged: () => () => {},
+        /** @param {import('../src/client.mjs').BridgeRequest} request */
         async request(request) {
           calls.push([credential.instanceId, request.tool, request.arguments]);
           if (offline.has(credential.instanceId)) throw new Error('not-connected');
           if (request.tool === 'list_shared_tabs' || request.tool === 'resolve_shared_tab') {
             if (request.tool === 'resolve_shared_tab') assert.deepEqual(request.arguments, { tabRef: tab.tabRef });
             const tabs = revoked.has(credential.instanceId) ? [] : [{ ...tab, mode: credential.instanceId === a.instanceId ? 'read-write' : 'read-only' }];
+            if (malformed.has(credential.instanceId)) return { tabs: [{ ...tab, connectionId: null }] };
             return { tabs };
           }
-          assert.equal(request.arguments.connectionId, tab.connectionId);
+          assert.equal(request.arguments?.connectionId, tab.connectionId);
           if (revoked.has(credential.instanceId)) return { error: 'not-connected' };
           if (request.tool === 'fill_element') {
-            writeStarted.resolve();
+            writeStarted.resolve(undefined);
             return pendingWrite.promise;
           }
           return { connectionId: tab.connectionId, context: credential.instanceId };
@@ -108,26 +115,46 @@ test('live package client discovers both profiles and pins each operation to its
   t.after(() => client.close());
   let notifications = 0; client.onToolsChanged(() => notifications++);
   const list = () => client.request({ tool: 'list_shared_tabs' });
+  const listTabs = async () => {
+    const result = await list();
+    assert.ok(isRecord(result) && Array.isArray(result.tabs));
+    return result.tabs.map((/** @type {unknown} */ returned) => {
+      assert.ok(isRecord(returned));
+      const { connectionId, tabRef, windowRef, instanceId, mode } = returned;
+      assert.ok(typeof connectionId === 'string' && typeof tabRef === 'string' && typeof windowRef === 'string');
+      assert.ok(typeof instanceId === 'string' && (mode === 'read-only' || mode === 'read-write'));
+      return { ...returned, connectionId, tabRef, windowRef, instanceId, mode };
+    });
+  };
+  /** @param {Record<string, unknown>} args */
   const resolve = args => client.request({ tool: 'resolve_shared_tab', arguments: args });
-  const [firstTab] = (await list()).tabs;
+  const [firstTab] = await listTabs();
+  assert.ok(firstTab);
   const operationId = randomUUID();
   const write = client.request({ tool: 'fill_element', arguments: { connectionId: firstTab.connectionId, operationId } });
   const rejected = assert.rejects(write, /capture-timeout/u);
   await writeStarted.promise;
   const previous = await store.read(), b = await store.stage(randomUUID());
-  assert.deepEqual((await list()).tabs, [firstTab]);
+  assert.deepEqual(await listTabs(), [firstTab]);
   await store.activate(b, previous.revision);
-  const [sameTab, secondTab] = (await list()).tabs;
+  const [sameTab, secondTab] = await listTabs();
+  assert.ok(sameTab && secondTab);
   assert.deepEqual(sameTab, firstTab);
   assert.deepEqual([sameTab.instanceId, secondTab.instanceId], [a.instanceId, b.instanceId]);
   assert.deepEqual([sameTab.mode, secondTab.mode], ['read-write', 'read-only']);
-  for (const field of ['tabRef', 'windowRef', 'connectionId']) assert.notEqual(firstTab[field], secondTab[field]);
-  assert.equal(bridges[0].closed, false); assert.equal(notifications, 2);
+  for (const field of /** @type {const} */ (['tabRef', 'windowRef', 'connectionId'])) assert.notEqual(firstTab[field], secondTab[field]);
+  const [firstBridge] = bridges;
+  assert.ok(firstBridge);
+  assert.equal(firstBridge.closed, false); assert.equal(notifications, 2);
   assert.deepEqual(await resolve({ selector: 'only' }), { error: 'ambiguous-tab', tabs: [firstTab, secondTab] });
   assert.deepEqual(await resolve({ selector: 'last-focused' }), { error: 'ambiguous-tab', tabs: [firstTab, secondTab] });
   assert.deepEqual(await resolve({ selector: 'active-per-window' }), { tabs: [firstTab, secondTab] });
   assert.deepEqual(await resolve({ tabRef: secondTab.tabRef }), { tabs: [secondTab] });
+  malformed.add(a.instanceId);
+  assert.deepEqual(await list(), { tabs: [secondTab], partial: true, unavailableProfiles: [a.instanceId] });
+  malformed.delete(a.instanceId);
 
+  /** @param {string} connectionId */
   const read = (connectionId, bridge = client) => bridge.request({ tool: 'read_page_context', arguments: { connectionId } });
   const restarted = packageClient('chrome', '/unused', directory, options);
   t.after(() => restarted.close());
@@ -141,14 +168,15 @@ test('live package client discovers both profiles and pins each operation to its
   await assert.rejects(read(firstTab.connectionId), /not-connected/u);
   offline.delete(a.instanceId);
   revoked.add(b.instanceId);
-  assert.deepEqual((await list()).tabs, [firstTab]);
+  assert.deepEqual(await listTabs(), [firstTab]);
   assert.deepEqual(await read(secondTab.connectionId), { error: 'not-connected' });
 
   const renewed = await store.stage(a.instanceId);
   await store.activate(renewed, (await store.read()).revision);
   const result = await client.request({ tool: 'fill_element', arguments: { connectionId: firstTab.connectionId, operationId } });
+  assert.ok(isRecord(result));
   assert.equal(result.status, 'rejected');
   assert.equal(calls.filter(([, tool]) => tool === 'fill_element').length, 1);
-  assert.equal(bridges[0].closed, true);
+  assert.equal(firstBridge.closed, true);
   assert.deepEqual((await store.read()).credentials, [b, renewed]);
 });

@@ -1,11 +1,37 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
+import { isWriteTool, MCP_WRITE_TIMEOUTS } from './catalog.mjs';
 import { createServer, createConnection } from 'node:net';
 import { chmod, unlink, lstat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { readFrames, writeFrame, createAssembly, resultChunks } from './framing.mjs';
-import { PROTOCOL, equal, idValid, BROKER_VERSION, readinessProof } from './security.mjs';
+import { PROTOCOL, equal, idValid, isFileError, isRecord, BROKER_VERSION, readinessProof } from './security.mjs';
 
+/** @typedef {import('node:net').Socket} Socket */
+/** @typedef {{ role: 'native', route: string } | { role: 'supervisor' } | ClientPeer} Peer */
+/**
+ * @typedef {object} ClientPeer
+ * @property {'client'} role
+ * @property {string} route
+ * @property {'chrome' | 'firefox'} browser
+ * @property {string} instanceId
+ * @property {string} credentialId
+ * @property {string} secret
+ */
+/**
+ * @typedef {object} PendingRequest
+ * @property {Socket} client
+ * @property {Socket} native
+ * @property {string} clientId
+ * @property {ReturnType<typeof createAssembly>} assembly
+ * @property {ReturnType<typeof setTimeout>} timer
+ */
+
+/**
+ * @param {string} path
+ * @param {number} [timeout]
+ * @returns {Promise<import('node:net').Socket>}
+ */
 export function connectSocket(path, timeout = 3000) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
@@ -15,11 +41,29 @@ export function connectSocket(path, timeout = 3000) {
   });
 }
 
-/** The broker routes opaque, authenticated requests; browser policy remains authoritative. */
+/**
+ * The broker routes opaque, authenticated requests; browser policy remains authoritative.
+ * @param {import('./security.mjs').NativeConfiguration} config
+ * @param {{ requestTimeout?: number, idleTimeout?: number, managedIdle?: boolean }} [options]
+ */
 export async function startBroker(config, { requestTimeout = 15_000, idleTimeout = 30_000, managedIdle = false } = {}) {
-  const sockets = new Set(), instances = new Map(), pending = new Map();
+  /** @type {Set<Socket>} */
+  const sockets = new Set();
+  /** @type {Map<string, Socket>} */
+  const instances = new Map();
+  /** @type {Map<string, PendingRequest>} */
+  const pending = new Map();
+  /** @type {Map<Socket, ClientPeer>} */
   const clients = new Map();
-  let idleTimer, closed = false, owned = false, inode;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let idleTimer;
+  /** @type {number | undefined} */
+  let inode;
+  let closed = false, owned = false;
+  /**
+   * @param {string} id
+   * @param {string} code
+   */
   const failRequest = (id, code) => {
     const job = pending.get(id); if (!job) return;
     pending.delete(id); clearTimeout(job.timer);
@@ -32,63 +76,69 @@ export async function startBroker(config, { requestTimeout = 15_000, idleTimeout
   const server = createServer(socket => {
     if (sockets.size >= 32) { socket.destroy(); return; }
     sockets.add(socket); if (!managedIdle) clearTimeout(idleTimer);
-    let hello, route;
+    /** @type {Peer | undefined} */
+    let peer;
     const handshake = setTimeout(() => socket.destroy(), 3000);
     const stop = readFrames(socket, message => {
-      if (!hello) {
-        if (!message || message.type !== 'hello' || message.protocol !== PROTOCOL) return socket.destroy();
-        if (message.role === 'supervisor') {
+      if (!isRecord(message)) return socket.destroy();
+      if (!peer) {
+        const { role, browser, instanceId, credentialId, secret } = message;
+        if (message.type !== 'hello' || message.protocol !== PROTOCOL) return socket.destroy();
+        if (role === 'supervisor') {
           if (!idValid(message.nonce) || !equal(message.proof, readinessProof(config, `client:${message.nonce}`))) return socket.destroy();
-          hello = message; clearTimeout(handshake);
+          peer = { role }; clearTimeout(handshake);
           writeFrame(socket, { type: 'ready', protocol: PROTOCOL, installationId: config.installationId, brokerVersion: BROKER_VERSION,
             nonce: message.nonce, pid: process.pid, proof: readinessProof(config, `broker:${message.nonce}:${config.installationId}:${BROKER_VERSION}:${process.pid}`) });
           return;
-        } else if (message.role === 'native') {
-          if (!equal(message.secret, config.hostSecret) || !idValid(message.instanceId) || !['chrome', 'firefox'].includes(message.browser) ||
-            !config.callers.includes(message.caller)) return socket.destroy();
-          route = `${message.browser}:${message.instanceId}`;
+        }
+        if (!idValid(instanceId) || (browser !== 'chrome' && browser !== 'firefox')) return socket.destroy();
+        const route = `${browser}:${instanceId}`;
+        if (role === 'native') {
+          if (!equal(secret, config.hostSecret) || typeof message.caller !== 'string' || !config.callers.includes(message.caller)) return socket.destroy();
           if (instances.has(route)) return socket.destroy();
           instances.set(route, socket);
-        } else if (message.role === 'client') {
-          if (!idValid(message.instanceId) || !['chrome', 'firefox'].includes(message.browser) || !idValid(message.credentialId) ||
-            typeof message.secret !== 'string' || message.secret.length !== 43) return socket.destroy();
-          route = `${message.browser}:${message.instanceId}`;
+          peer = { role, route };
+        } else if (role === 'client') {
+          if (!idValid(credentialId) || typeof secret !== 'string' || secret.length !== 43) return socket.destroy();
           // Native endpoint must validate this credential against its own grant on every request.
-          clients.set(socket, { route, credentialId: message.credentialId, secret: message.secret });
+          peer = { role, route, credentialId, secret, browser, instanceId };
+          clients.set(socket, peer);
           if (managedIdle) clearTimeout(idleTimer);
         } else return socket.destroy();
-        hello = message; clearTimeout(handshake);
+        clearTimeout(handshake);
         writeFrame(socket, { type: 'ready', protocol: PROTOCOL }); return;
       }
-      if (hello.role === 'supervisor') {
-        if (message?.type !== 'disconnect-client' || !idValid(message.id) || !idValid(message.instanceId) ||
-          !['chrome', 'firefox'].includes(message.browser) || !idValid(message.credentialId) || typeof message.credentialSecret !== 'string' || message.credentialSecret.length !== 43) return socket.destroy();
-        const targetRoute = `${message.browser}:${message.instanceId}`;
-        for (const [client, identity] of clients) if (identity.route === targetRoute && identity.credentialId === message.credentialId && equal(identity.secret, message.credentialSecret)) client.destroy();
+      if (peer.role === 'supervisor') {
+        const { id, browser, instanceId, credentialId, credentialSecret } = message;
+        if (message.type !== 'disconnect-client' || !idValid(id) || !idValid(instanceId) ||
+          (browser !== 'chrome' && browser !== 'firefox') || !idValid(credentialId) || typeof credentialSecret !== 'string' || credentialSecret.length !== 43) return socket.destroy();
+        const targetRoute = `${browser}:${instanceId}`;
+        for (const [client, identity] of clients) if (identity.route === targetRoute && identity.credentialId === credentialId && equal(identity.secret, credentialSecret)) client.destroy();
         const native = instances.get(targetRoute);
-        if (native) writeFrame(native, { type: 'client-disconnected', credentialId: message.credentialId, credentialSecret: message.credentialSecret, instanceId: message.instanceId, browser: message.browser });
-        writeFrame(socket, { type: 'disconnected', id: message.id });
+        if (native) writeFrame(native, { type: 'client-disconnected', credentialId, credentialSecret, instanceId, browser });
+        writeFrame(socket, { type: 'disconnected', id });
         return;
       }
-      if (hello.role === 'client') {
-        if (!message || message.type !== 'request' || !idValid(message.id) || !message.request || typeof message.request !== 'object' ||
+      if (peer.role === 'client') {
+        const { request } = message;
+        if (message.type !== 'request' || !idValid(message.id) || !isRecord(request) ||
           pending.size >= 64 || [...pending.values()].filter(job => job.client === socket).length >= 4) return socket.destroy();
-        const native = instances.get(route);
+        const native = instances.get(peer.route);
         if (!native) { writeFrame(socket, { type: 'result', id: message.id, error: 'not-connected' }); return; }
         const id = randomUUID();
         const job = { client: socket, native, clientId: message.id, assembly: createAssembly(), timer: setTimeout(() => {
           try { writeFrame(native, { type: 'cancel', id }); } catch { native.destroy(); }
           failRequest(id, 'capture-timeout');
-        }, ['click_element', 'fill_element', 'select_option', 'set_checked', 'write_elements'].includes(message.request.tool) ? Math.max(requestTimeout, 90000) : requestTimeout) };
+        }, isWriteTool(request.tool) ? Math.max(requestTimeout, MCP_WRITE_TIMEOUTS.broker) : requestTimeout) };
         pending.set(id, job);
-        writeFrame(native, { type: 'request', id, credentialId: hello.credentialId, credentialSecret: hello.secret,
-          instanceId: hello.instanceId, browser: hello.browser, request: message.request });
+        writeFrame(native, { type: 'request', id, credentialId: peer.credentialId, credentialSecret: peer.secret,
+          instanceId: peer.instanceId, browser: peer.browser, request });
       } else {
-        if (message?.type === 'tools-changed' && idValid(message.credentialId)) {
-          for (const [client, identity] of clients) if (identity.route === route && identity.credentialId === message.credentialId) writeFrame(client, { type: 'tools-changed' });
+        if (message.type === 'tools-changed' && idValid(message.credentialId)) {
+          for (const [client, identity] of clients) if (identity.route === peer.route && identity.credentialId === message.credentialId) writeFrame(client, { type: 'tools-changed' });
           return;
         }
-        if (!message || message.type !== 'result-chunk' || typeof message.id !== 'string') return socket.destroy();
+        if (message.type !== 'result-chunk' || typeof message.id !== 'string') return socket.destroy();
         const job = pending.get(message.id);
         if (!job || job.native !== socket) return; // Ignore late responses and other instances.
         const value = job.assembly(message);
@@ -99,13 +149,15 @@ export async function startBroker(config, { requestTimeout = 15_000, idleTimeout
     }, () => socket.destroy());
     socket.once('close', () => {
       stop(); clearTimeout(handshake); sockets.delete(socket); clients.delete(socket);
-      if (hello?.role === 'native' && instances.get(route) === socket) instances.delete(route);
+      const disconnected = peer;
+      if (disconnected?.role === 'native' && instances.get(disconnected.route) === socket) instances.delete(disconnected.route);
       // Several chats can share one credential. Revoke only its last matching lease.
       // A socket with a forged secret must never keep an authorized grant alive.
-      if (hello?.role === 'client' && ![...clients.values()].some(client =>
-        client.route === route && client.credentialId === hello.credentialId && equal(client.secret, hello.secret))) {
+      if (disconnected?.role === 'client' && ![...clients.values()].some(client =>
+        client.route === disconnected.route && client.credentialId === disconnected.credentialId && equal(client.secret, disconnected.secret))) {
+        const { route, credentialId, secret, instanceId, browser } = disconnected;
         const native = instances.get(route);
-        if (native) { try { writeFrame(native, { type: 'client-disconnected', credentialId: hello.credentialId, credentialSecret: hello.secret, instanceId: hello.instanceId, browser: hello.browser }); } catch { native.destroy(); } }
+        if (native) { try { writeFrame(native, { type: 'client-disconnected', credentialId, credentialSecret: secret, instanceId, browser }); } catch { native.destroy(); } }
       }
       for (const [id, job] of pending) {
         if (job.native === socket) failRequest(id, 'not-connected');
@@ -114,7 +166,7 @@ export async function startBroker(config, { requestTimeout = 15_000, idleTimeout
           try { writeFrame(job.native, { type: 'cancel', id }); } catch { job.native.destroy(); }
         }
       }
-      if (!managedIdle || hello?.role === 'client') idle();
+      if (!managedIdle || disconnected?.role === 'client') idle();
     });
     socket.on('error', () => socket.destroy());
   });
@@ -124,11 +176,11 @@ export async function startBroker(config, { requestTimeout = 15_000, idleTimeout
     for (const id of pending.keys()) failRequest(id, 'not-connected');
     if (server.listening) await new Promise(resolve => server.close(resolve));
     if (owned) {
-      try { if ((await lstat(config.socket)).ino === inode) await unlink(config.socket); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      try { if ((await lstat(config.socket)).ino === inode) await unlink(config.socket); } catch (error) { if (!isFileError(error, 'ENOENT')) throw error; }
     }
   };
   // Never unlink an occupied or stale path automatically: doctor reports recovery steps.
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.socket, resolve); });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(config.socket, () => resolve(undefined)); });
   owned = true;
   await chmod(config.socket, 0o600); inode = (await lstat(config.socket)).ino;
   idle();

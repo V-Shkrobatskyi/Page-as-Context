@@ -44,7 +44,7 @@ Use synthetic pages and rules only. Follow the [deployment guide](../../docs/ent
 - [ ] Exercise a managed-storage read error and successful retry without silently disabling protection.
 - [ ] Verify force-install separately if preventing extension removal/disablement is required.
 
-## S5 source controls, data exclusions and diagnostics
+## Capture source rules, data exclusions, and diagnostics
 
 - [ ] Deploy `docs/enterprise/data-controls.json` on actual supported management channels; verify policy loading, status, source counts and value-source labels without exposing internal lists.
 - [ ] Check exact/subdomain/IDN/terminal-dot matches, standard/nonstandard ports, deny priority, absent/empty lists and redirects during capture. A blocked root must not be captured; a blocked iframe and its descendants must not be read or offered as missing browser permissions.
@@ -56,7 +56,7 @@ Use synthetic pages and rules only. Follow the [deployment guide](../../docs/ent
 - [ ] Inspect journal and report with synthetic secrets in page content, URLs, titles, filenames, errors, filters and policy values. None may appear. Include-log is unchecked by default and reports are never sent automatically.
 - [ ] Check keyboard navigation, screen reader labels/status, light/dark themes, narrow screens and Firefox Android. File save remains unavailable on Android; clipboard follows policy.
 
-The S5 checklist above is pending live device/management-channel verification; automated tests are not a substitute for these observations.
+These checks still need to be run on real devices and through the supported management channels.
 
 ## Optional capture history
 

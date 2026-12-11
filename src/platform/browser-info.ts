@@ -14,7 +14,7 @@ export interface BrowserInfoDependencies {
 }
 
 function clean(value: string | undefined): string {
-  return (value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').trim().slice(0, 80);
+  return (value ?? '').replace(/\p{Cc}/gu, ' ').trim().slice(0, 80);
 }
 
 function version(value: string | undefined): string {

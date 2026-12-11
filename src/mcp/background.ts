@@ -1,18 +1,17 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
-import { validateToolArguments } from '../../helper/src/catalog.mjs';
+import { POPUP_SETTINGS_KEY } from '../popup-settings';
+import { BATCH_WRITE_ACTIONS, isWriteTool, MCP_WRITE_TIMEOUTS, SINGLE_WRITE_ACTIONS, validateToolArguments } from '../../helper/src/catalog.mjs';
 import type { TargetReadRequest } from './targeted-read';
 import { browser, type Browser } from 'wxt/browser';
 import { readMcpContext } from './capture';
 import { MCP_SETTINGS_KEY, resolveMcpSettings, saveMcpSettings, automaticMcp, mcpWritesEnabled, maxWriteActions, autoDisconnectMilliseconds, type McpSettings } from './settings';
-import { assertAction, redactionMode } from '../policy/model';
+import { assertAction } from '../policy/model';
 import { hasMcpTransmissionConsent, mcpBrowserPermissions } from './permissions';
-import type { SemanticTree } from '../core/model';
-import { waitForFillObservation, type FillScopeRequest } from './fill-scoped';
-import { OperationLedger, WRITE_TOOLS, actionArguments, batchArguments, isWriteTool, type Receipt } from './operations';
-import { executeBatch } from './batch';
+import type { FillScopeRequest } from './fill-scoped';
+import { OperationLedger, actionArguments, batchArguments, validMcpId as validId } from './operations';
 import { sourceAllowed } from '../policy/sources';
-import type { ActionSnapshot, ActionOutcome } from '../adapters/actions/contract';
+import type { ActionSnapshot } from '../adapters/actions/contract';
 import { technicalEvent } from '../diagnostics/client';
 import { redactSemanticTree } from '../core/privacy/redact';
 import { MCP_STATE_CHANGED } from './ui-events';
@@ -25,23 +24,21 @@ import { hfsPermission, DEFAULT_HFS_ENDPOINT, validateHfsEndpoint } from './hfs-
 import { createAuthentication } from '../../integrations/hfs/auth.mjs';
 import { generateHfsConfiguration } from '../../integrations/hfs/config';
 import { MCP_ACTIONS, type McpAction } from './policy';
+import { clientKind, UNLIMITED_EXPIRY, type Client, type Grant, type Share, type Source, type PairingRequest } from './session-state';
+import { readMcpSettingsStatus, type McpSettingsStatus } from './settings-status';
+import { runBatchWrite, runSingleWrite } from './writes';
+import { createMcpApprovals } from './approvals';
 
 const INSTANCE_KEY = 'mcp-instance-v1', CLIENTS_KEY = 'mcp-clients-v1', PAUSE_KEY = 'mcp-paused-v1';
 const HFS_RETRY_ALARM = 'mcp-hfs-reconnect';
 const RETRY_ALARM = 'mcp-reconnect', EXPIRY_ALARM = 'mcp-expiry';
-const UNLIMITED_EXPIRY = 8640000000000000;
-const validId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9_-]{16,80}$/u.test(value);
 const digest = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))), byte => byte.toString(16).padStart(2, '0')).join('');
 const validName = (value: unknown): value is string => typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 80 && !/[\p{Cc}\p{Cf}]/u.test(value);
-interface Client { explicitTabAccess?: boolean; id: string; hash: string; addedAt?: number; name?: string; shared?: boolean; transport?: TransportKind; actions?: McpAction[] }
 function validateClients(value: unknown): Client[] {
-  if (!Array.isArray(value) || value.length > 32 || value.some(client => !client || !validId(client.id) || client.explicitTabAccess !== undefined && typeof client.explicitTabAccess !== 'boolean' || client.addedAt !== undefined && (!Number.isSafeInteger(client.addedAt) || client.addedAt <= 0 || client.addedAt > 8640000000000000) || client.transport !== undefined && !['native', 'hfs'].includes(client.transport) || client.actions !== undefined && (!Array.isArray(client.actions) || client.actions.length > 4 || new Set(client.actions).size !== client.actions.length || client.actions.some((action: unknown) => !MCP_ACTIONS.includes(action as McpAction))) || client.shared !== undefined && typeof client.shared !== 'boolean' || typeof client.hash !== 'string' || !/^[a-f0-9]{64}$/u.test(client.hash) || client.name !== undefined && !validName(client.name)) ||
+  if (!Array.isArray(value) || value.length > 32 || value.some(client => !client || !validId(client.id) || client.explicitTabAccess !== undefined && typeof client.explicitTabAccess !== 'boolean' || client.addedAt !== undefined && (!Number.isSafeInteger(client.addedAt) || client.addedAt <= 0 || client.addedAt > 8640000000000000) || client.transport !== undefined && !['native', 'hfs'].includes(client.transport) || client.actions !== undefined && (!Array.isArray(client.actions) || client.actions.length > MCP_ACTIONS.length || new Set(client.actions).size !== client.actions.length || client.actions.some((action: unknown) => !MCP_ACTIONS.includes(action as McpAction))) || client.shared !== undefined && typeof client.shared !== 'boolean' || typeof client.hash !== 'string' || !/^[a-f0-9]{64}$/u.test(client.hash) || client.name !== undefined && !validName(client.name)) ||
     new Set(value.map(client => client.id)).size !== value.length) throw new Error('invalid-clients');
   return value;
 }
-interface Grant { transport?: TransportKind; lease?: string; id: string; clientId: string; clientHash: string; tabId: number; origin: string; expires: number; revision: string; write: boolean; sessionApproval: boolean; busy?: boolean }
-interface Share { clientIds?: string[]; ref: string; tabId: number; origin: string; url: string; expires: number; revision: string; write: boolean; idleMs: number; hardExpires: number; loading?: boolean }
-interface Source { tabId: number; url: string; expires: number }
 type NativeRequest = ExecutionRequest;
 
 /** Owns browser-session sharing intent and credential-bound execution grants. */
@@ -56,7 +53,6 @@ export function createMcpController() {
   let nativeState = 'disconnected', hfsState = 'disconnected', hfsRetries = 0;
   let hfsLeaseRetryAt = 0;
   const reconnectReadOnly = new Set<string>();
-  const clientKind = (client: Client): TransportKind => client.transport ?? 'native';
   const routeLive = (request: ExecutionRequest) => {
     const route = routes.get(request.route ?? 'native');
     return !!route?.ready && (request.lease === undefined || request.lease === route.lease);
@@ -69,11 +65,11 @@ export function createMcpController() {
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   const sources = new Map<string, Source>(), grants = new Map<string, Grant>(), pending = new Map<string, AbortController>();
   const deniedPairing = new Map<string, { hash: string; expires: number }>();
-  const pairing = new Map<string, { id: string; hash: string; code: string; expires: number; name?: string; transport?: TransportKind }>();
+  const pairing = new Map<string, PairingRequest>();
   const snapshots = new Map<string, ActionSnapshot>(), ledger = new OperationLedger();
   const busyTabs = new Set<number>();
   const pendingClients = new Map<string, string>();
-  const approvals = new Map<string, { grant: Grant; action: string; target: string; expires: number; tabId?: number; answer: (allow: boolean, reason?: 'approval-timeout' | 'approval-unavailable') => void }>();
+  const approvals = createMcpApprovals();
   let generation = 0;
   let clientRegistryRevision = 0;
   let pairingExpiry: ReturnType<typeof setTimeout> | undefined;
@@ -111,13 +107,13 @@ export function createMcpController() {
     for (const [id, grant] of grants) if (grant.clientId === clientId) {
       grants.delete(id); disposeSnapshot(id); ledger.clearGrant(id);
     }
-    for (const approval of [...approvals.values()]) if (approval.grant.clientId === clientId) approval.answer(false);
+    approvals.cancelWhere(approval => approval.grant.clientId === clientId);
     for (const [id, client] of pendingClients) if (client === clientId) pending.get(id)?.abort();
     pairing.delete(clientId); schedulePairingExpiry(); notifyTools(clientId);
   };
   const invalidate = () => { generation++; const clients = new Set([...grants.values()].map(grant => grant.clientId)); grants.clear(); for (const client of clients) notifyTools(client); for (const controller of pending.values()) controller.abort(); pending.clear();
     for (const snapshot of snapshots.values()) snapshot.dispose(); snapshots.clear();
-    for (const approval of [...approvals.values()]) approval.answer(false); ledger.clear(); };
+    approvals.cancelWhere(() => true); ledger.clear(); };
   const stop = () => { for (const abort of startAbort.values()) abort.abort(); startAbort.clear(); for (const route of routes.values()) route.close(); routes.clear(); starting.clear(); nativeState = hfsState = 'disconnected'; hfsRetries = 0; void browser.alarms?.clear(HFS_RETRY_ALARM); deniedPairing.clear(); halted = true; retries = 0; void browser.alarms?.clear(RETRY_ALARM); shares.clear(); clearTimeout(expiryTimer); void browser.alarms?.clear(EXPIRY_ALARM); invalidate(); pairing.clear(); schedulePairingExpiry(); sources.clear(); transport = 'disconnected'; notifyUi(); };
   let pendingIdentity: Promise<string> | undefined;
   const identity = async () => {
@@ -142,7 +138,7 @@ export function createMcpController() {
   } } }, null, 2);
   const dropGrant = (grant: Grant) => {
     grants.delete(grant.id); disposeSnapshot(grant.id); ledger.clearGrant(grant.id);
-    for (const approval of [...approvals.values()]) if (approval.grant === grant) approval.answer(false);
+    approvals.cancelWhere(approval => approval.grant === grant);
     for (const [id, tabId] of pendingTabs) if (tabId === grant.tabId && pendingClients.get(id) === grant.clientId) pending.get(id)?.abort();
     notifyTools(grant.clientId);
   };
@@ -249,24 +245,6 @@ export function createMcpController() {
     if (!client || clientKind(client) !== (request.route ?? 'native') || client.hash !== await digest(request.credentialSecret)) throw new Error('not-connected');
     return { ...effective, clientHash: client.hash, client };
   };
-  const requestApproval = (grant: Grant, action: string, target: string, signal: AbortSignal, windowId?: number): Promise<'allowed' | 'approval-denied' | 'approval-timeout' | 'approval-unavailable'> => new Promise(resolve => {
-    const id = crypto.randomUUID();
-    const answer = (allow: boolean, reason: 'approval-denied' | 'approval-timeout' | 'approval-unavailable' = 'approval-denied') => {
-      if (!approvals.has(id)) return;
-      const approval = approvals.get(id)!; approvals.delete(id); clearTimeout(timer); signal.removeEventListener('abort', abort);
-      if (approval.tabId !== undefined) void browser.tabs.remove(approval.tabId).catch(() => {});
-      resolve(allow ? 'allowed' : reason);
-    };
-    const abort = () => answer(false), timer = setTimeout(() => answer(false, 'approval-timeout'), 45000);
-    const approval = { grant, action, target, expires: Date.now() + 45000, answer, tabId: undefined as number | undefined };
-    approvals.set(id, approval); signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) { answer(false); return; }
-    void browser.tabs.create({ url: browser.runtime.getURL('/mcp-approval.html') + '#' + id, active: true, ...(windowId === undefined ? {} : { windowId }) }).then(tab => {
-      if (!approvals.has(id)) { if (tab.id !== undefined) void browser.tabs.remove(tab.id).catch(() => {}); return; }
-      approval.tabId = tab.id;
-      if (tab.windowId !== undefined) void browser.windows?.update(tab.windowId, { focused: true }).catch(() => {});
-    }, () => answer(false, 'approval-unavailable'));
-  });
   const execute = async (request: NativeRequest, controller: AbortController, ticket: number) => {
     const args = request.request.arguments ?? {};
     if (request.request.tool === 'pair') {
@@ -295,8 +273,11 @@ export function createMcpController() {
       return { status: 'pending', code: value.code };
     }
     const effective = await authorizeClient(request);
-    const allowedWrites = Object.entries(WRITE_TOOLS).filter(([, action]) => (effective.client.actions ?? [...MCP_ACTIONS]).includes(action) && (effective.snapshot.policy.McpAllowedActions ?? ['click', 'fill', 'select-option', 'set-checked']).includes(action)).map(([tool]) => tool);
-    const batchAllowed = allowedWrites.some(tool => tool !== 'click_element');
+    const clientActions = effective.client.actions ?? MCP_ACTIONS;
+    const policyActions = effective.snapshot.policy.McpAllowedActions ?? MCP_ACTIONS;
+    const allowedActions = new Set(clientActions.filter(action => policyActions.includes(action)));
+    const allowedWrites = Object.entries(SINGLE_WRITE_ACTIONS).filter(([, action]) => allowedActions.has(action)).map(([tool]) => tool);
+    const batchAllowed = BATCH_WRITE_ACTIONS.some(action => allowedActions.has(action));
     const writeCapabilities = [...allowedWrites, ...(batchAllowed ? ['write_elements'] : [])];
     const writeAllowed = mcpWritesEnabled(effective.settings) && (effective.snapshot.policy.McpAllowedModes ?? ['read-only', 'read-write']).includes('read-write');
     if (request.request.tool === 'list-tools') {
@@ -338,140 +319,69 @@ export function createMcpController() {
     const targetRead = request.request.tool === 'read_target_context' ? validateToolArguments('read_target_context', args) as unknown as TargetReadRequest : undefined;
     if (!validId(args.connectionId) || !targetRead && !isWrite && Object.keys(args).some(key => key !== 'connectionId')) throw new Error('invalid-request');
     const grant = grants.get(args.connectionId);
+    if (!grant) throw new Error('not-connected');
     const authorize = () => {
-      if (ticket !== generation || controller.signal.aborted || !routeLive(request) || !grant || grant.transport !== (request.route ?? 'native') || grant.lease !== request.lease || grants.get(grant.id) !== grant || grant.clientId !== request.credentialId || grant.clientHash !== effective.clientHash ||
+      if (ticket !== generation || controller.signal.aborted || !routeLive(request) || grant.transport !== (request.route ?? 'native') || grant.lease !== request.lease || grants.get(grant.id) !== grant || grant.clientId !== request.credentialId || grant.clientHash !== effective.clientHash ||
         grant.expires <= Date.now() || grant.revision !== effective.revision) throw new Error('not-connected');
     };
     authorize();
     const refreshActivity = () => {
-      const now = Date.now(), share = grant && shares.get(grant.tabId);
-      if (!automaticMcp(effective.settings) || paused || halted || ticket !== generation || controller.signal.aborted || !grant || grants.get(grant.id) !== grant ||
+      const now = Date.now(), share = shares.get(grant.tabId);
+      if (!automaticMcp(effective.settings) || paused || halted || ticket !== generation || controller.signal.aborted || grants.get(grant.id) !== grant ||
         grant.expires <= now || !share || share.expires <= now || share.revision !== grant.revision) return;
       share.expires = Math.min(now + share.idleMs, share.hardExpires);
       for (const peer of grants.values()) if (peer.tabId === grant.tabId && peer.revision === share.revision && peer.expires > now) peer.expires = share.expires;
       scheduleExpiry(); notifyUi();
     };
-    pendingTabs.set(request.id, grant!.tabId);
-    const tab = await getMcpTab(grant!.tabId);
-    if (!tab.url || new URL(tab.url).origin !== grant!.origin || tab.incognito || tab.discarded || !sourceAllowed(tab.url, effective.controls.sources)) throw new Error('not-connected');
-    const mode = grant!.write && writeAllowed ? 'read-write' : 'read-only';
+    pendingTabs.set(request.id, grant.tabId);
+    const tab = await getMcpTab(grant.tabId);
+    if (!tab.url || new URL(tab.url).origin !== grant.origin || tab.incognito || tab.discarded || !sourceAllowed(tab.url, effective.controls.sources)) throw new Error('not-connected');
+    const mode = grant.write && writeAllowed ? 'read-write' : 'read-only';
     const capabilities = ['read_page_context', 'read_target_context', ...(mode === 'read-write' ? writeCapabilities : [])];
-    if (request.request.tool === 'get_connection_status') return { connectionId: grant!.id, mode, capabilities, expiresAt: grant!.expires === UNLIMITED_EXPIRY ? null : grant!.expires, busy: !!grant!.busy,
+    if (request.request.tool === 'get_connection_status') return { connectionId: grant.id, mode, capabilities, expiresAt: grant.expires === UNLIMITED_EXPIRY ? null : grant.expires, busy: !!grant.busy,
       maxActions: mode === 'read-write' ? maxWriteActions(effective.settings, effective.snapshot.policy) : 0,
       inputMechanism: import.meta.env.BROWSER === 'firefox' ? 'programmatic-dom-events' : 'cdp-pointer-and-native-dom-setters',
       frameActions: 'accessible-same-origin; transformed or cross-origin frame targets unsupported', customAriaWidgets: false, customButtons: 'named div/span role=button with explicit nonnegative tabindex; programmatic DOM events in Firefox' };
     const capture = async (fillScope?: FillScopeRequest, collectScopeTree = false, targetRequest?: TargetReadRequest) => {
-      disposeSnapshot(grant!.id);
-      const result = await readMcpContext(grant!.tabId, authorize, false, controller.signal, undefined, { owner: grant!.id, write: mode === 'read-write', expires: grant!.expires,
+      disposeSnapshot(grant.id);
+      const result = await readMcpContext(grant.tabId, authorize, false, controller.signal, undefined, { owner: grant.id, write: mode === 'read-write', expires: grant.expires,
         collectScopeTree, responseReserveBytes: collectScopeTree ? 4096 : 0,
-        retain: snapshot => snapshots.set(grant!.id, snapshot) }, fillScope, targetRequest);
-      authorize(); return { ...result, connectionId: grant!.id };
+        retain: snapshot => snapshots.set(grant.id, snapshot) }, fillScope, targetRequest);
+      authorize(); return { ...result, connectionId: grant.id };
     };
-    if (batch) {
-      if (mode !== 'read-write' || !batchAllowed || batch.actions.some(item => !allowedWrites.some(tool => WRITE_TOOLS[tool as keyof typeof WRITE_TOOLS] === item.action))) throw new Error('read-only');
+    if (batch || action) {
+      if (mode !== 'read-write' || (batch
+        ? !batchAllowed || batch.actions.some(item => !allowedActions.has(item.action))
+        : !allowedWrites.includes(request.request.tool))) throw new Error('read-only');
       assertAction(effective.snapshot.policy, 'mcp-write');
-      const limit = maxWriteActions(effective.settings, effective.snapshot.policy);
-      if (batch.actions.length > limit) return { operationId: batch.operationId, status: 'rejected', error: 'max-actions-exceeded', maxActions: limit, instructions: 'Split the actions into separate calls using fresh snapshots. No actions were started.' };
-      return ledger.execute(grant!.id, batch, async () => {
-        const reject = (error: string): Receipt => ({ operationId: batch.operationId, status: 'rejected', error,
-          actions: batch.actions.map((_, index) => ({ index, status: 'not-started' })) });
-        if (grant!.busy || busyTabs.has(grant!.tabId)) return reject('connection-busy');
-        const initial = snapshots.get(grant!.id);
-        if (!initial || initial.snapshotId !== batch.snapshotId) return reject('stale-snapshot');
-        grant!.busy = true; busyTabs.add(grant!.tabId);
-        const validate = async () => {
+      if (batch) {
+        const limit = maxWriteActions(effective.settings, effective.snapshot.policy);
+        if (batch.actions.length > limit) return { operationId: batch.operationId, status: 'rejected', error: 'max-actions-exceeded', maxActions: limit, instructions: 'Split the actions into separate calls using fresh snapshots. No actions were started.' };
+      }
+      const session: Parameters<typeof runSingleWrite>[1] = {
+        grant, signal: controller.signal, sessionApprovalAllowed: effective.sessionApprovalAllowed, ledger, busyTabs, snapshots,
+        authorize, capture, refreshActivity,
+        async validate() {
           authorize(); const current = await authorizeClient(request); assertAction(current.snapshot.policy, 'mcp-write');
-          const target = await getMcpTab(grant!.tabId);
-          if (current.revision !== grant!.revision || !mcpWritesEnabled(current.settings) || !target.url || target.incognito || target.discarded ||
-            target.url !== tab.url || new URL(target.url).origin !== grant!.origin || !sourceAllowed(target.url, current.controls.sources)) throw new Error('policy-blocked');
+          const target = await getMcpTab(grant.tabId);
+          if (current.revision !== grant.revision || !mcpWritesEnabled(current.settings) || !target.url || target.incognito || target.discarded ||
+            batch && target.url !== tab.url || new URL(target.url).origin !== grant.origin || !sourceAllowed(target.url, current.controls.sources)) throw new Error('policy-blocked');
           authorize();
-        };
-        try {
-          return await executeBatch(batch, initial, { signal: controller.signal, validate,
-            async approve(item, target) {
-              if (grant!.sessionApproval && effective.sessionApprovalAllowed) return 'allowed';
-              return requestApproval(grant!, item.action, `${target.role}${target.name ? ': ' + target.name.slice(0, 1000) : ''}`, controller.signal, tab.windowId);
-            },
-            async capture() {
-              const payload = await capture(undefined, true), snapshot = snapshots.get(grant!.id)!;
-              const tree = snapshot.scopeTree; snapshot.scopeTree = undefined;
-              return { payload, snapshot, tree };
-            },
-            invalidate() { for (const peer of grants.values()) if (peer.tabId === grant!.tabId) disposeSnapshot(peer.id); },
-            applied() { refreshActivity(); technicalEvent({ code: 'mcp-write', result: 'success', reason: 'none' }); },
-          });
-        } finally { grant!.busy = false; busyTabs.delete(grant!.tabId); }
-      });
-    }
-    if (action) {
-      if (mode !== 'read-write' || !allowedWrites.includes(request.request.tool)) throw new Error('read-only');
-      assertAction(effective.snapshot.policy, 'mcp-write');
-      return ledger.execute(grant!.id, action, async () => {
-        const receipt = (outcome: ActionOutcome) => ({ operationId: action.operationId, status: outcome.status, ...(outcome.error ? { error: outcome.error } : {}) });
-        if (grant!.busy || busyTabs.has(grant!.tabId)) return receipt({ status: 'rejected', error: 'connection-busy' });
-        grant!.busy = true; busyTabs.add(grant!.tabId);
-        const snapshot = snapshots.get(grant!.id);
-        let actionStarted = false, actionOutcome: ActionOutcome | undefined;
-        try {
-          if (!snapshot || snapshot.snapshotId !== action.snapshotId || snapshot.expires <= Date.now() || !snapshot.targets.has(action.elementRef)) return receipt({ status: 'rejected', error: 'stale-snapshot' });
-          const validate = async () => {
-            authorize(); const current = await authorizeClient(request); assertAction(current.snapshot.policy, 'mcp-write');
-            const target = await getMcpTab(grant!.tabId);
-            if (current.revision !== grant!.revision || !mcpWritesEnabled(current.settings) || !target.url || target.incognito || target.discarded ||
-              new URL(target.url).origin !== grant!.origin || !sourceAllowed(target.url, current.controls.sources)) throw new Error('policy-blocked');
-            authorize();
-          };
-          await validate();
-          if (!grant!.sessionApproval || !effective.sessionApprovalAllowed) {
-            const target = snapshot.targets.get(action.elementRef)!;
-            const approval = await requestApproval(grant!, action.action, `${target.role}${target.name ? ': ' + target.name.slice(0, 1000) : ''}`, controller.signal, tab.windowId);
-            if (approval !== 'allowed') return receipt({ status: 'rejected', error: approval });
-          }
-          await validate();
-          let before: SemanticTree | undefined, baselineRef = action.elementRef;
-          if (action.action === 'fill' && action.responseMode === 'scoped') {
-            // Collect an operation-local baseline. Long-lived action snapshots keep
-            // only node identities/refs, never a retained copy of form contents.
-            let temporary: ActionSnapshot | undefined;
-            try {
-              await readMcpContext(grant!.tabId, authorize, false, controller.signal, undefined, {
-                owner: 'fill-scope-' + crypto.randomUUID(), write: true, expires: grant!.expires, collectScopeTree: true,
-                retain: value => { temporary = value; },
-              });
-              const identity = snapshot.targets.get(action.elementRef)?.captureIdentity;
-              const target = identity && [...(temporary?.targets.values() ?? [])].find(value => value.captureIdentity === identity);
-              if (target) { before = temporary?.scopeTree; baselineRef = target.ref; }
-            } catch { await validate(); }
-            finally { if (temporary) { temporary.scopeTree = undefined; temporary.dispose(); } }
-            await validate();
-          }
-          actionStarted = true;
-          const outcome = actionOutcome = await snapshot.run(action, controller.signal, validate);
-          for (const peer of grants.values()) if (peer.tabId === grant!.tabId) disposeSnapshot(peer.id);
-          technicalEvent({ code: 'mcp-write', result: outcome.status === 'applied' ? 'success' : 'error', reason: outcome.status === 'applied' ? 'none' : 'failed' });
-          if (outcome.status !== 'applied') return receipt(outcome);
-          refreshActivity();
-          try {
-            const scoped = action.action === 'fill' && action.responseMode === 'scoped';
-            if (scoped || action.action === 'click') { await waitForFillObservation(controller.signal); await validate(); }
-            const result = await capture(scoped ? { before, elementRef: baselineRef, parentTag: outcome.parentTag } : undefined);
-            return { ...receipt(outcome), snapshotId: result.snapshotId, snapshot: result };
-          }
-          catch { return { ...receipt(outcome), snapshotUnavailable: 'post-action-capture-unavailable' }; }
-        } catch {
-          if (actionOutcome?.status === 'applied') return { ...receipt(actionOutcome), snapshotUnavailable: 'post-action-capture-unavailable' };
-          if (actionOutcome) return receipt(actionOutcome);
-          return receipt(actionStarted ? { status: 'outcome-unknown', error: 'outcome-unknown' }
-            : { status: 'rejected', error: controller.signal.aborted ? 'approval-denied' : 'policy-blocked' });
-        }
-        finally { if (snapshots.get(grant!.id) === snapshot) disposeSnapshot(grant!.id); grant!.busy = false; busyTabs.delete(grant!.tabId); }
-      });
+        },
+        approve(action, target) {
+          return approvals.request(grant, action, `${target.role}${target.name ? ': ' + target.name.slice(0, 1000) : ''}`, controller.signal, tab.windowId);
+        },
+        disposeSnapshot: () => disposeSnapshot(grant.id),
+        invalidateTabSnapshots() { for (const peer of grants.values()) if (peer.tabId === grant.tabId) disposeSnapshot(peer.id); },
+      };
+      if (batch) return runBatchWrite(batch, session);
+      if (action) return runSingleWrite(action, session);
     }
     if (request.request.tool !== 'read_page_context' && !targetRead) throw new Error('read-only');
-    if (grant!.busy || busyTabs.has(grant!.tabId)) throw new Error('connection-busy');
-    grant!.busy = true; busyTabs.add(grant!.tabId);
+    if (grant.busy || busyTabs.has(grant.tabId)) throw new Error('connection-busy');
+    grant.busy = true; busyTabs.add(grant.tabId);
     try { const result = await capture(undefined, false, targetRead); refreshActivity(); technicalEvent({ code: 'mcp-read', result: 'success' }); return result; }
-    finally { grant!.busy = false; busyTabs.delete(grant!.tabId); }
+    finally { grant.busy = false; busyTabs.delete(grant.tabId); }
   };
   const scopedId = (kind: TransportKind, lease: string, id: string) => `${kind}:${lease}:${id}`;
   const runRequest = async (raw: ExecutionRequest): Promise<unknown> => {
@@ -481,7 +391,7 @@ export function createMcpController() {
     if (pending.size >= 16 || pending.has(id)) throw new Error('connection-busy');
     const request = { ...raw, id }, controller = new AbortController(), ticket = generation;
     pending.set(id, controller); pendingClients.set(id, request.credentialId);
-    const timeout = setTimeout(() => controller.abort(), isWriteTool(request.request.tool) ? 85000 : 14000);
+    const timeout = setTimeout(() => controller.abort(), isWriteTool(request.request.tool) ? MCP_WRITE_TIMEOUTS.browser : 14000);
     try {
       const result = await execute(request, controller, ticket);
       // Preserve known per-step outcomes even if access changes just after execution.
@@ -591,7 +501,7 @@ export function createMcpController() {
   };
   const clearTab = (tabId: number, removed = false) => {
     tabEpochs.set(tabId, (tabEpochs.get(tabId) ?? 0) + 1);
-    for (const approval of [...approvals.values()]) if (removed && approval.tabId === tabId || approval.grant.tabId === tabId) approval.answer(false);
+    approvals.cancelWhere(approval => (removed && approval.tabId === tabId) || approval.grant.tabId === tabId);
     for (const [id, source] of sources) if (source.tabId === tabId) { sources.delete(id); disposeSnapshot('preview-' + id); }
     for (const grant of [...grants.values()]) if (grant.tabId === tabId) dropGrant(grant);
     for (const [id, target] of pendingTabs) if (target === tabId) pending.get(id)?.abort();
@@ -599,7 +509,7 @@ export function createMcpController() {
   };
   browser.tabs.onRemoved?.addListener(tabId => { shares.delete(tabId); clearTab(tabId, true); tabEpochs.delete(tabId); scheduleExpiry(); });
   browser.tabs.onUpdated?.addListener((tabId, change) => {
-    if (change.url) for (const [id, approval] of approvals) if (approval.tabId === tabId && change.url !== browser.runtime.getURL('/mcp-approval.html') + '#' + id) approval.answer(false);
+    if (change.url) approvals.cancelForNavigation(tabId, change.url);
     if (change.url || change.status === 'loading' || change.discarded) {
       const share = shares.get(tabId);
       if (share) {
@@ -647,7 +557,7 @@ export function createMcpController() {
       } catch { stop(); }
       void syncShares().catch(() => notifyUi());
     }
-    if (area === 'managed' || area === 'local' && ['data-controls-v1', 'capture-sources-v1', 'popup-settings', 'redaction-filters-v1', MCP_SETTINGS_KEY].some(key => key in changes)) {
+    if (area === 'managed' || area === 'local' && ['data-controls-v1', 'capture-sources-v1', POPUP_SETTINGS_KEY, 'redaction-filters-v1', MCP_SETTINGS_KEY].some(key => key in changes)) {
       const reconnect = area === 'local' && !!changes[MCP_SETTINGS_KEY] && routes.size > 0;
       shares.clear(); invalidate();
       if (area === 'managed' || changes[MCP_SETTINGS_KEY]) {
@@ -708,7 +618,7 @@ export function createMcpController() {
     if (settingsPage && raw.action === 'client-actions' && validId(raw.clientId)) {
       if (effective.snapshot.policy.McpSettingsLocked || effective.snapshot.policy.UserPreferencesSaveAllowed === false) throw new Error('policy-blocked');
       const known = await clients();
-      if (!known.some(client => client.id === raw.clientId) || !Array.isArray(raw.actions) || raw.actions.length > 4 || new Set(raw.actions).size !== raw.actions.length || raw.actions.some(action => !MCP_ACTIONS.includes(action as McpAction))) throw new Error('invalid-request');
+      if (!known.some(client => client.id === raw.clientId) || !Array.isArray(raw.actions) || raw.actions.length > MCP_ACTIONS.length || new Set(raw.actions).size !== raw.actions.length || raw.actions.some(action => !MCP_ACTIONS.includes(action as McpAction))) throw new Error('invalid-request');
       await browser.storage.local.set({ [CLIENTS_KEY]: known.map(client => client.id === raw.clientId ? { ...client, actions: raw.actions } : client) });
       revokeClientAccess(raw.clientId); await syncShares(); notifyUi(); return { ok: true };
     }
@@ -891,39 +801,15 @@ export function createMcpController() {
       return { ok: true };
     }
     if (raw.action === 'read') {
-      const source = validId(raw.sourceId) ? sources.get(raw.sourceId) : undefined;
-      const selected = source && source.expires > Date.now() ? await getMcpTab(source.tabId).catch(() => undefined) : undefined;
-      const selectedTitle = selected && selected.url === source?.url && !selected.incognito && !selected.discarded ? selected.title?.slice(0, 300) || 'Untitled tab' : undefined;
-      const connections = await Promise.all([...grants.values()].map(async grant => {
-        const tab = await getMcpTab(grant.tabId).catch(() => undefined);
-        return { id: grant.id, clientId: grant.clientId, expires: grant.expires, mode: grant.write ? 'read-write' : 'read-only',
-          ...(tab && !tab.incognito && !tab.discarded ? { tabTitle: tab.title?.slice(0, 300) || 'Untitled tab' } : {}) };
-      }));
-      const sharedClients = await clients();
-      const sharedTabs = await Promise.all([...shares.values()].map(async share => {
-        const tab = await getMcpTab(share.tabId).catch(() => undefined);
-        return { tabRef: share.ref, mode: share.write ? 'write' : 'read', expires: share.expires === UNLIMITED_EXPIRY ? null : share.expires, title: effective.data.includeTitle ? tab?.title?.slice(0, 300) || 'Untitled tab' : 'Shared tab',
-          connections: [...grants.values()].filter(grant => grant.tabId === share.tabId && grant.expires > Date.now() && grant.revision === effective.revision).map(grant => ({
-            connectionId: grant.id, name: sharedClients.find(client => client.id === grant.clientId)?.name ?? 'AI client', write: grant.write,
-            skipPrompts: grant.sessionApproval && effective.sessionApprovalAllowed,
-          })) };
-      }));
-      return { ok: true, sharedTabs, instanceId: await identity(), browser: import.meta.env.BROWSER, transport, paused,
-      transports: { native: nativeState, hfs: hfsState }, hfsLeaseRetryAt: hfsState === 'provider-already-connected' && !halted && !hfsStopped ? hfsLeaseRetryAt : null, httpClipboardAllowed: effective.snapshot.policy.ClipboardExportAllowed !== false,
-      httpClients: (await readInstallation())?.clients.map(({ id, name }) => ({ id, name, approved: sharedClients.some(client => client.id === id && clientKind(client) === 'hfs') })) ?? [],
-      settings: effective.settings, preferences: effective.preferences, revision: effective.revision,
-      sessionApprovalAllowed: effective.sessionApprovalAllowed, allowedModes: effective.snapshot.policy.McpAllowedModes ?? ['read-only', 'read-write'],
-      locked: effective.snapshot.policy.McpSettingsLocked === true || effective.snapshot.policy.UserPreferencesSaveAllowed === false,
-      locks: { format: effective.snapshot.policy.ForcedExportFormat !== undefined, compression: effective.snapshot.policy.ForcedCompression !== undefined,
-        redaction: redactionMode(effective.snapshot.policy) !== 'user-controlled' },
-      allowedFormats: effective.snapshot.policy.AllowedExportFormats ?? ['semantic-text', 'markdown'],
-      allowedCompression: effective.snapshot.policy.AllowedCompressionLevels ?? ['without', 'detailed', 'compact', 'maximum'],
-      requiredBuiltinFilters: effective.snapshot.policy.RequiredBuiltinFilters ?? [], managedRuleCount: effective.snapshot.policy.ManagedRedactionRules?.length ?? 0,
-      testAllowed: effective.snapshot.policy.McpTestAllowed !== false && effective.snapshot.policy.PreviewAllowed !== false,
-      copyAllowed: effective.snapshot.policy.ClipboardExportAllowed !== false, saveAllowed: effective.snapshot.policy.FileExportAllowed !== false,
-      clients: (await clients()).map(client => ({ id: client.id, ...(client.addedAt !== undefined ? { addedAt: client.addedAt } : {}), transport: clientKind(client), actions: client.actions ?? [...MCP_ACTIONS], shared: client.shared === true, ...(client.name ? { name: client.name } : {}) })),
-      pending: [...pairing.values()].filter(value => value.expires > Date.now()).map(value => ({ id: value.id, code: value.code, ...(value.name ? { name: value.name } : {}) })),
-      selectedTab: selectedTitle ? { title: selectedTitle } : null, connections };
+      const status = await readMcpSettingsStatus({
+        effective, source: validId(raw.sourceId) ? sources.get(raw.sourceId) : undefined,
+        grants, shares, pairing, clients, identity,
+        transportStatus: () => ({
+          transport, paused, transports: { native: nativeState, hfs: hfsState },
+          hfsLeaseRetryAt: hfsState === 'provider-already-connected' && !halted && !hfsStopped ? hfsLeaseRetryAt : null,
+        }),
+      });
+      return { ...status };
     }
     if (raw.action === 'apply') { await saveMcpSettings(raw.settings, String(raw.revision)); return { ok: true }; }
     if (raw.action === 'start') { halted = false; retries = 0; await start(); return { ok: true }; }
@@ -978,11 +864,15 @@ export function createMcpController() {
   // Setup finalization and registry edits must not overwrite another window's clients.
   let clientMutationQueue = Promise.resolve();
   const clientMutations = new Set(['hfs-add-client', 'hfs-reset', 'hfs-import', 'hfs-generate', 'hfs-export-client', 'hfs-client-value', 'revoke', 'client-actions', 'membership', 'rename', 'approve']);
-  const queuedUi: typeof ui = (raw, sender) => {
+  /* eslint-disable no-redeclare -- These TypeScript overload signatures share one implementation. */
+  function queuedUi(raw: { action: 'read'; sourceId?: string }, sender: Browser.runtime.MessageSender): Promise<McpSettingsStatus>;
+  function queuedUi(raw: Record<string, unknown>, sender: Browser.runtime.MessageSender): ReturnType<typeof ui>;
+  function queuedUi(raw: Record<string, unknown>, sender: Browser.runtime.MessageSender): ReturnType<typeof ui> {
     if (!clientMutations.has(String(raw?.action))) return ui(raw, sender);
     const result = clientMutationQueue.then(() => ui(raw, sender));
     clientMutationQueue = result.then(() => {}, () => {});
     return result;
-  };
+  }
+  /* eslint-enable no-redeclare */
   return { ui: queuedUi, stop, initialize: recover, refreshAction: updateIcons };
 }

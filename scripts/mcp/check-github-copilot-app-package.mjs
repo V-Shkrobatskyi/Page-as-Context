@@ -6,6 +6,17 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { verifyPackage } from '../../helper/src/desktop-package.mjs';
+import { isFileError, isRecord } from '../../helper/src/security.mjs';
+
+/** @param {unknown} result */
+function jsonResponse(result) {
+  assert.ok(isRecord(result) && Array.isArray(result.content));
+  const content = /** @type {unknown} */ (result.content[0]);
+  assert.ok(isRecord(content) && content.type === 'text' && typeof content.text === 'string');
+  const json = /** @type {unknown} */ (JSON.parse(content.text));
+  assert.ok(isRecord(json));
+  return json;
+}
 
 const source = resolve(process.argv[2] ?? '');
 const probe = process.argv[3] === '--probe';
@@ -19,27 +30,45 @@ try {
   await cp(source, installed, { recursive: true });
   await verifyPackage(installed);
   const plugin = join(installed, 'plugins/page-as-context');
-  const readJson = async path => JSON.parse(await readFile(join(plugin, path), 'utf8'));
-  const manifest = await readJson('plugin.json');
+  /** @param {string} path */
+  const readJson = async path => {
+    const json = /** @type {unknown} */ (JSON.parse(await readFile(path, 'utf8')));
+    assert.ok(isRecord(json), `Expected a JSON object in ${path}.`);
+    return json;
+  };
+  const manifest = await readJson(join(plugin, 'plugin.json'));
   assert.equal(manifest.$schema, 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json');
   assert.equal(manifest.version, release.version);
   const supportedFields = new Set(['$schema', 'author', 'description', 'license', 'name', 'version', 'homepage', 'repository']);
   for (const field of Object.keys(manifest)) assert.ok(supportedFields.has(field), `Unexpected manifest field: ${field}`);
-  for (const field of ['homepage', 'repository']) if (manifest[field]) assert.equal(new URL(manifest[field]).protocol, 'https:');
-  const catalog = JSON.parse(await readFile(join(installed, '.github/plugin/marketplace.json'), 'utf8'));
+  for (const field of ['homepage', 'repository']) {
+    const url = manifest[field];
+    if (url === undefined) continue;
+    assert.ok(typeof url === 'string');
+    assert.equal(new URL(url).protocol, 'https:');
+  }
+  const catalog = await readJson(join(installed, '.github/plugin/marketplace.json'));
   assert.equal(catalog.name, `page-as-context-copilot-app${probe ? '-probe' : ''}`);
   assert.deepEqual(catalog.plugins, [{ name: manifest.name, source: './plugins/page-as-context', version: manifest.version, description: manifest.description }]);
   assert.ok((await stat(join(plugin, 'runtime/node'))).mode & 0o111);
-  const config = await readJson('mcp.json');
+  const config = await readJson(join(plugin, 'mcp.json'));
   assert.equal(config.$schema, 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json');
   const names = probe ? ['loader-probe'] : ['browser-chrome', 'browser-firefox'];
-  assert.deepEqual(Object.keys(config.mcpServers).sort(), names);
-  const imported = path => import(pathToFileURL(join(plugin, path)));
-  const { Client } = await imported('helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js');
-  const { StdioClientTransport } = await imported('helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js');
+  const { mcpServers } = config;
+  assert.ok(isRecord(mcpServers));
+  assert.deepEqual(Object.keys(mcpServers).sort(), names);
+  /** @param {string} path */
+  const imported = path => import(pathToFileURL(join(plugin, path)).href);
+  const { Client } = /** @type {typeof import('../../helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js')} */ (
+    await imported('helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js'));
+  const { StdioClientTransport } = /** @type {typeof import('../../helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js')} */ (
+    await imported('helper/node_modules/@modelcontextprotocol/sdk/dist/esm/client/stdio.js'));
   for (const name of names) {
-    const entry = config.mcpServers[name], browser = name.replace('browser-', '');
+    const browser = name.replace('browser-', '');
+    /** @type {unknown} */
+    const entry = mcpServers[name];
     assert.deepEqual(entry, { type: 'stdio', command: './runtime/node', args: ['${PLUGIN_ROOT}/server.mjs', ...(probe ? [] : [browser])], cwd: './', env: { NODE_OPTIONS: '', NODE_PATH: '' } });
+    /** @param {string} value */
     const expand = value => value.replaceAll('${PLUGIN_ROOT}', plugin);
     const state = join(root, `state-${name}`);
     const args = entry.args.map(expand);
@@ -51,11 +80,11 @@ try {
         assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['loader_probe']);
         const nonce = randomUUID();
         const result = await client.callTool({ name: 'loader_probe', arguments: { nonce } });
-        assert.deepEqual(JSON.parse(result.content[0].text), { nonce, browserAccess: false });
+        assert.deepEqual(jsonResponse(result), { nonce, browserAccess: false });
       } else {
         const status = await client.callTool({ name: 'setup_status', arguments: {} });
-        assert.equal(JSON.parse(status.content[0].text).nativeInstalled, false);
-        assert.deepEqual(await readdir(state).catch(error => { if (error.code === 'ENOENT') return []; throw error; }), []);
+        assert.equal(jsonResponse(status).nativeInstalled, false);
+        assert.deepEqual(await readdir(state).catch(error => { if (isFileError(error, 'ENOENT')) return []; throw error; }), []);
       }
     } finally { await client.close(); }
   }

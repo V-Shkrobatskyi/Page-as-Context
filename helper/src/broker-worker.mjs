@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
-import { configuration } from './security.mjs';
+import { configuration, isFileError } from './security.mjs';
 import { startBroker } from './broker.mjs';
 
 // Dedicated process: never inherit or write the caller's MCP protocol stream.
@@ -13,5 +13,5 @@ try {
   process.once('SIGTERM', stop); process.once('SIGINT', stop);
 } catch (error) {
   // A concurrent successful bind belongs to another starter. Never unlink or replace it.
-  process.exitCode = error.code === 'EADDRINUSE' ? 0 : 1;
+  process.exitCode = isFileError(error, 'EADDRINUSE') ? 0 : 1;
 }

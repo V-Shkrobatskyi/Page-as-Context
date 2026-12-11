@@ -31,6 +31,10 @@ flow was user-verified; Firefox live testing for that package was skipped.
 For a different HTTP-capable client, use the separate [Local HTTP (HFS) guide](hfs-integration.md).
 Do not configure HFS or a duplicate manual server when using a native plugin.
 
+In ChatGPT Desktop, open the installed plugin's edit view and choose **Upload new
+version** from the three-dot menu to update it in place. Use the new **-plugin.zip**.
+See the [ChatGPT update steps](../integrations/chatgpt/PACKAGE-README.md#update-or-remove).
+
 ## Connect once
 
 1. Install the Page as Context browser extension and the plugin for your AI app.

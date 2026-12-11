@@ -1,17 +1,20 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
+import { POPUP_SETTINGS_KEY } from '@/src/popup-settings';
 import './style.css';
 import { browser, type Browser } from 'wxt/browser';
 import type { CompressionLevel } from '@/src/core/contracts';
 import { defaultAutoDisconnect, type McpSettings, type McpAutoDisconnect } from '@/src/mcp/settings';
 import type { ExportPreferences } from '@/src/policy/model';
 import { requestMcpPermissions } from '@/src/mcp/permissions';
-import { MCP_ACTIONS, type McpAction } from '@/src/mcp/policy';
+import { MCP_ACTIONS } from '@/src/mcp/policy';
 import { MCP_STATE_CHANGED } from '@/src/mcp/ui-events';
 import { downloadBlob } from '@/src/save-context';
 import { isDownloadCancellation } from '@/src/download-errors';
 import { hfsLauncher } from '@/src/mcp/launchers';
 import { setupSettingHelp } from './setting-help';
+import type { McpSettingsStatus } from '@/src/mcp/settings-status';
+import { renderSharedTabs, updateSharedTabCountdowns } from './shared-tabs';
 
 const disposeSettingHelp = setupSettingHelp();
 window.addEventListener('pagehide', disposeSettingHelp, { once: true });
@@ -45,13 +48,6 @@ function updateHfsStatus() {
     if (status.textContent !== message) status.textContent = message;
   }
 }
-function updateCountdowns() {
-  for (const cell of document.querySelectorAll<HTMLTableCellElement>('#shared-tabs [data-expires]')) {
-    const remaining = Math.max(0, Number(cell.dataset.expires) - Date.now());
-    const text = remaining < 60000 ? `${Math.ceil(remaining / 1000)} sec` : `${Math.ceil(remaining / 60000)} min`;
-    if (cell.textContent !== text) { cell.textContent = text; cell.setAttribute('aria-label', `Auto-disconnect in ${text}`); }
-  }
-}
 const unavailableMessage = 'MCP request unavailable. Check permissions, organization policies and the source tab, then refresh.';
 const requestErrors = new Map([
   ['source-required', 'The selected tab is missing or expired. Open the extension popup on the page you want to share and choose Connect MCP again.'],
@@ -69,10 +65,14 @@ const requestErrors = new Map([
 class McpUiError extends Error {
   constructor(readonly code: unknown) { super(typeof code === 'string' ? requestErrors.get(code) ?? unavailableMessage : unavailableMessage); }
 }
+/* eslint-disable no-redeclare -- These TypeScript overload signatures share one implementation. */
+function request(action: 'read', fields: { sourceId: string }): Promise<McpSettingsStatus>;
+function request(action: string, fields?: Record<string, unknown>): Promise<any>;
 async function request(action: string, fields: Record<string, unknown> = {}): Promise<any> {
   const result = await browser.runtime.sendMessage({ type: 'mcp-ui-v1', action, ...fields });
   if (!result?.ok) throw new McpUiError(result?.code); return result;
 }
+/* eslint-enable no-redeclare */
 function clear() { generation++; capturedRevision = ''; output.value = ''; get('captured').textContent = ''; get<HTMLButtonElement>('copy').disabled = true; get<HTMLButtonElement>('save').disabled = true; }
 function draft(): McpSettings {
   const unit = get<HTMLSelectElement>('timeout-unit').value as McpAutoDisconnect['unit'];
@@ -131,19 +131,19 @@ async function load() {
   appliedEnabled = result.settings.enabled; automatic = result.settings.connection === 'automatic';
   get('start').textContent = automatic ? 'Retry connection' : 'Start helper connection';
   get('pause').textContent = result.paused ? 'Resume' : 'Pause all';
-  get('pause').dataset.paused = String(result.paused === true);
-  for (const option of get<HTMLSelectElement>('mode').options) option.disabled = !result.allowedModes.includes(option.value);
+  get('pause').dataset.paused = String(result.paused);
+  for (const option of get<HTMLSelectElement>('mode').options) option.disabled = !result.allowedModes.some(value => value === option.value);
   get<HTMLSelectElement>('write-approval').options[1]!.disabled = !result.sessionApprovalAllowed;
   fieldLocks = result.locks; savedData = result.settings.data;
-  for (const option of get<HTMLSelectElement>('format').options) option.disabled = !result.allowedFormats.includes(option.value);
-  for (const option of get<HTMLSelectElement>('compression').options) option.disabled = !result.allowedCompression.includes(option.value);
+  for (const option of get<HTMLSelectElement>('format').options) option.disabled = !result.allowedFormats.some(value => value === option.value);
+  for (const option of get<HTMLSelectElement>('compression').options) option.disabled = !result.allowedCompression.some(value => value === option.value);
   get('managed-filters').textContent = `Required built-in filters: ${result.requiredBuiltinFilters.length ? result.requiredBuiltinFilters.join(', ') : 'none'} · Managed custom rules: ${result.managedRuleCount}. Mandatory rules cannot be disabled here.`;
   get('transport').textContent = `Helper: ${result.transports?.native ?? result.transport}`;
   if (!loaded) { status.textContent = result.settings.enabled ? 'MCP is enabled. Connect an AI app and share a tab.' : 'MCP is off. Local output tests remain available when permitted.'; loaded = true; }
   get('instance').textContent = `Browser: ${result.browser} · Instance: ${result.instanceId} · Extension ID: ${browser.runtime.id}`;
   get<HTMLButtonElement>('copy-instance').disabled = false;
   if (!modified) {
-    const settings = result.settings as McpSettings, preferences = result.preferences;
+    const { settings, preferences } = result;
     get<HTMLInputElement>('enabled').checked = settings.enabled;
     get<HTMLInputElement>('native-enabled').checked = settings.nativeEnabled !== false;
     get<HTMLInputElement>('hfs-enabled').checked = settings.hfs?.enabled === true;
@@ -158,10 +158,10 @@ async function load() {
     get<HTMLSelectElement>('format').value = preferences.format; get<HTMLSelectElement>('compression').value = preferences.compression;
     get<HTMLInputElement>('redact').checked = preferences.redactSensitiveData;
   }
-  hfsState = result.transports?.hfs ?? 'disconnected'; hfsPaused = result.paused === true;
+  hfsState = result.transports?.hfs ?? 'disconnected'; hfsPaused = result.paused;
   hfsLeaseRetryAt = typeof result.hfsLeaseRetryAt === 'number' && Number.isFinite(result.hfsLeaseRetryAt) ? result.hfsLeaseRetryAt : 0;
   updateHfsStatus();
-  get('http-clients').replaceChildren(...(result.httpClients ?? []).map((profile: { id: string; name: string; approved?: boolean }) => {
+  get('http-clients').replaceChildren(...(result.httpClients ?? []).map(profile => {
     const { row, actions } = clientRow(`Client ID: ${profile.id}`, profile.name);
     const copyValue = (label: string, field: 'url' | 'authorization') => {
       const control = button(label, async () => {
@@ -171,7 +171,7 @@ async function load() {
           status.textContent = 'Copied';
         } catch { status.textContent = 'Could not copy. Check clipboard access and refresh client settings.'; }
       });
-      control.disabled = locked || !profile.approved || result.httpClipboardAllowed === false;
+      control.disabled = locked || !profile.approved || !result.httpClipboardAllowed;
       if (!profile.approved) control.title = 'Authorize this client before copying connection details.';
       return control;
     };
@@ -194,7 +194,7 @@ async function load() {
     return row;
   }));
   const selectedTabLabel = result.selectedTab ? `Selected tab (not connected): ${result.selectedTab.title}` : 'No source tab selected.';
-  get('pairing').replaceChildren(...result.pending.map((value: { id: string; code: string; name?: string }) => {
+  get('pairing').replaceChildren(...result.pending.map(value => {
     const { row, actions } = clientRow(`Code: ${value.code} · Client ID: ${value.id}`, value.name);
     actions.classList.add('pairing-actions');
     const information = document.createElement('div'); information.className = 'pairing-info';
@@ -210,8 +210,8 @@ async function load() {
   get('connection-mode-note').textContent = allowWrite
     ? 'Connecting grants this client reading and supported actions on the selected tab. The applied write approval setting controls action prompts. Clicks can submit data or cause irreversible changes.'
     : 'Connecting grants this client read-only access to the selected tab. Page actions are unavailable. Apply Read and write mode before connecting if you want to allow actions.';
-  get('clients').replaceChildren(...result.clients.map((value: { id: string; name?: string; shared?: boolean; transport?: string; actions?: McpAction[]; addedAt?: number }) => {
-    const connection = result.connections.find((connection: { clientId: string }) => connection.clientId === value.id);
+  get('clients').replaceChildren(...result.clients.map(value => {
+    const connection = result.connections.find(connection => connection.clientId === value.id);
     const { row, actions } = clientRow(`Client ID: ${value.id}`, value.name, connection ? `Connected tab: ${connection.tabTitle ?? 'Title unavailable'}` : selectedTabLabel, value.addedAt);
     const connect = button(`Connect selected tab (${connectionMode})`, async () => { const result = await request('connect', { clientId: value.id, sourceId, allowWrite }); status.textContent = `Connected. Give your assistant connectionId: ${result.connectionId}`; await load(); }); connect.disabled = !sourceId;
     connect.setAttribute('aria-describedby', 'connection-mode-note');
@@ -248,35 +248,21 @@ async function load() {
   }));
   if (!result.clients.length) get('clients').append(emptyState('No approved clients yet. Pair a client through the helper to get started.'));
   clearInterval(countdownTimer); countdownTimer = undefined;
-  get('shared-tabs').replaceChildren(...(result.sharedTabs ?? []).map((tab: { tabRef: string; title: string; mode: string; expires: number | null; connections?: { connectionId: string; name: string; write: boolean; skipPrompts: boolean }[] }) => {
-    const row = document.createElement('tr'), title = document.createElement('td'), mode = document.createElement('td'), remaining = document.createElement('td'), action = document.createElement('td');
-    title.textContent = tab.title; mode.textContent = tab.mode === 'write' ? 'Write' : 'Read';
-    const approvals = document.createElement('td'); approvals.className = 'shared-tab-approvals';
-    for (const connection of tab.connections ?? []) {
-      const label = document.createElement('label'), checkbox = document.createElement('input'), name = document.createElement('span');
-      label.className = 'shared-client-approval'; checkbox.type = 'checkbox'; checkbox.checked = connection.skipPrompts;
-      checkbox.disabled = locked || !result.sessionApprovalAllowed || !connection.write || result.paused || result.transport !== 'ready';
-      name.textContent = connection.name;
-      checkbox.setAttribute('aria-label', `Skip prompts for ${connection.name} in ${tab.title}`);
-      checkbox.addEventListener('change', () => {
-        checkbox.disabled = true;
-        void run(async () => {
-          try { await request('connection-approval', { tabRef: tab.tabRef, connectionId: connection.connectionId, skip: checkbox.checked }); await load(); }
-          catch (error) { checkbox.checked = connection.skipPrompts; throw error; }
-        });
-      });
-      label.append(checkbox, name); approvals.append(label);
-    }
-    if (!approvals.childElementCount) approvals.textContent = '—';
-    remaining.className = 'shared-tab-remaining';
-    if (tab.expires === null) { remaining.textContent = 'Unlimited'; remaining.setAttribute('aria-label', 'Auto-disconnect: Unlimited'); }
-    else { remaining.dataset.expires = String(tab.expires); remaining.title = `Expires ${new Date(tab.expires).toLocaleString()}`; }
-    action.append(button('Off', async () => { await request('unshare', { tabRef: tab.tabRef }); await load(); }));
-    row.append(title, mode, approvals, remaining, action); return row;
-  }));
-  updateCountdowns();
-  if (document.querySelector('#shared-tabs [data-expires]') || hfsState === 'provider-already-connected' && hfsLeaseRetryAt > 0) countdownTimer = setInterval(() => {
-    updateCountdowns(); updateHfsStatus();
+  const sharedTabs = get('shared-tabs');
+  renderSharedTabs(sharedTabs, result, {
+    run,
+    async setSkipPrompts(tabRef, connectionId, skip) {
+      await request('connection-approval', { tabRef, connectionId, skip });
+      await load();
+    },
+    async unshare(tabRef) {
+      await request('unshare', { tabRef });
+      await load();
+    },
+  });
+  updateSharedTabCountdowns(sharedTabs);
+  if (sharedTabs.querySelector('[data-expires]') || hfsState === 'provider-already-connected' && hfsLeaseRetryAt > 0) countdownTimer = setInterval(() => {
+    updateSharedTabCountdowns(sharedTabs); updateHfsStatus();
     if (hfsState === 'provider-already-connected' && hfsLeaseRetryAt > 0 && hfsLeaseRetryAt <= Date.now() && refreshedHfsDeadline !== hfsLeaseRetryAt) {
       refreshedHfsDeadline = hfsLeaseRetryAt; void run(load);
     }
@@ -407,7 +393,7 @@ get('save').addEventListener('click', () => void run(async () => {
   const link = document.createElement('a'); link.href = downloadUrl; link.download = 'page-as-context-mcp-preview.json'; link.click();
 }));
 const changed = (changes: Record<string, unknown>, area: string) => {
-  if (area === 'managed' || area === 'local' && ['mcp-settings-v1', 'mcp-clients-v1', 'mcp-hfs-installation-v1', 'popup-settings', 'redaction-filters-v1', 'capture-sources-v1', 'data-controls-v1'].some(key => key in changes)) { clear(); void run(load); }
+  if (area === 'managed' || area === 'local' && ['mcp-settings-v1', 'mcp-clients-v1', 'mcp-hfs-installation-v1', POPUP_SETTINGS_KEY, 'redaction-filters-v1', 'capture-sources-v1', 'data-controls-v1'].some(key => key in changes)) { clear(); void run(load); }
 };
 browser.storage.onChanged.addListener(changed);
 const stateChanged = (message: unknown, sender: Browser.runtime.MessageSender) => {

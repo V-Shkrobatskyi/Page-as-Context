@@ -14,8 +14,8 @@ vi.mock('wxt/browser', () => ({ browser: {} }));
 const auth = createAuthentication(), instanceId = 'browser_instance_0001', clientId = 'http_client_00000001', secret = 'a'.repeat(43), providerSecret = '1'.repeat(64);
 const relays: ReturnType<typeof createRelay>[] = [];
 afterEach(() => { for (const relay of relays) relay.unload(); relays.length = 0; vi.useRealTimers(); });
-function fixture() {
-  const relay = createRelay({ endpoint: 'http://127.0.0.1:39861', providerSecret }); relays.push(relay);
+function fixture(relay = createRelay({ endpoint: 'http://127.0.0.1:39861', providerSecret })) {
+  relays.push(relay);
   const send = async (path: string, body: unknown = {}, headers: Record<string, string> = {}, method = 'POST') => {
     const requestHeaders: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers };
     const responseHeaders: Record<string, string> = {};
@@ -46,14 +46,18 @@ it('signs the direction, exact route, instance, lease, nonce, timestamp and body
   for (const [direction, path, changed, payload] of [['response', '/a', scope, body], ['request', '/b', scope, body], ['request', '/a', { ...scope, leaseId: 'other' }, body], ['request', '/a', scope, { x: 2 }]] as const)
     expect(await auth.verify(providerSecret, direction, path, changed, payload, mac)).toBe(false);
 });
-it('uses the pinned source verbatim and generates executable standalone server_code', () => {
+function loadGeneratedRelay(yaml: string) {
+  const source = yaml.split('server_code: |\n')[1]!.split('\n').map(line => line.slice(2)).join('\n');
+  const moduleExports = {} as ReturnType<typeof createRelay>;
+  new Function('exports', 'require', source)(moduleExports, (name: string) => { expect(name).toBe('node:crypto'); return { webcrypto: crypto }; });
+  return moduleExports;
+}
+it('generates executable standalone server_code without test provider code', () => {
   const yaml = generateHfsConfiguration('http://127.0.0.1:39861', providerSecret);
   expect(yaml).toContain('localhost_admin: false'); expect(yaml).toContain('vfs: {}');
-  const source = yaml.split('server_code: |\n')[1]!.split('\n').map(line => line.slice(2)).join('\n');
-  const exports: any = {};
-  new Function('exports', 'require', source)(exports, (name: string) => { expect(name).toBe('node:crypto'); return { webcrypto: crypto }; });
-  expect(typeof exports.middleware).toBe('function'); exports.unload();
-  expect(source).not.toContain('synthetic-provider');
+  const relay = loadGeneratedRelay(yaml);
+  expect(typeof relay.middleware).toBe('function'); relay.unload();
+  expect(yaml).not.toContain('synthetic-provider');
 });
 it('fails closed on endpoint/policy/settings migration without enabling HTTP', () => {
   expect(validateMcpSettings({ version: 1, enabled: true, mode: 'read-only', inherit: true }).hfs).toBeUndefined();
@@ -68,6 +72,14 @@ it('rejects provider impersonation, duplicate registrations and unowned/late rep
   expect((await f.provider('register', { protocolVersion: 1, generation: crypto.randomUUID(), challenge: challenge.body.challenge })).status).toBe(409);
   expect((await f.provider('reply', { ticket: auth.random(), status: 200, body: {} }, lease)).status).toBe(404);
   expect((await f.provider('control', { clients: [] }, 'wrong-lease')).status).toBe(410);
+});
+it('rejects malformed client lists without replacing admitted credentials', async () => {
+  const f = fixture(), lease = await f.register();
+  const hash = await auth.hash(secret);
+  for (const clients of [[null], [{ id: clientId, hash: [hash] }], [{ id: clientId, hash }, { id: clientId, hash }]]) {
+    expect((await f.provider('control', { clients }, lease)).status).toBe(400);
+  }
+  expect((await f.consumer({}, undefined, clientId, 'GET')).status).toBe(405);
 });
 it('keeps a normal long poll alive and expires its renewed lease after 45 seconds of inactivity', async () => {
   vi.useFakeTimers();
@@ -129,12 +141,19 @@ it('expires dispatched work, rejects late reply and sends a scoped cancel withou
   const events = (await f.provider('poll', {}, lease)).body.events;
   expect(events).toEqual([{ type: 'cancel', ticket: command.ticket }]);
 });
-it('gives grouped writes the 95-second relay deadline instead of the read timeout', async () => {
-  vi.useFakeTimers(); const f = fixture(), lease = await f.register();
-  const response = f.consumer({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'write_elements', arguments: {} } }, 'session_000000000001');
+it.each(['direct', 'generated'])('uses the same write and read deadlines in the %s relay', async variant => {
+  vi.useFakeTimers();
+  const generated = variant === 'generated' ? loadGeneratedRelay(generateHfsConfiguration('http://127.0.0.1:39861', providerSecret)) : undefined;
+  const f = fixture(generated), lease = await f.register();
+  const session = 'session_000000000001';
+  const response = f.consumer({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'write_elements', arguments: {} } }, session);
   const command = (await f.provider('poll', {}, lease)).body.events[0];
+  const read = f.consumer({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_page_context', arguments: {} } }, session);
+  const readCommand = (await f.provider('poll', {}, lease)).body.events[0];
   expect(command.deadline - Date.now()).toBe(95000);
+  expect(readCommand.deadline - Date.now()).toBe(20000);
   await vi.advanceTimersByTimeAsync(20001);
+  expect((await read).status).toBe(504);
   expect((await f.provider('reply', { ticket: command.ticket, status: 200, body: { jsonrpc: '2.0', id: 1, result: {} } }, lease)).status).toBe(200);
   expect((await response).status).toBe(200);
 });

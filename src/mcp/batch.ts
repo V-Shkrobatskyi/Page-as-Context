@@ -5,6 +5,7 @@ import type { ActionCommand, ActionSnapshot, IssuedTarget } from '../adapters/ac
 import { ACTION_ROLES } from '../adapters/actions/contract';
 import type { BatchAction, BatchCommand, Receipt, StepReceipt } from './operations';
 import { waitForFillObservation } from './fill-scoped';
+import { collectSemanticNodes } from './semantic-nodes';
 
 export interface BatchCapture<T> { snapshot: ActionSnapshot; tree?: SemanticTree; payload: T }
 export interface BatchPort<T> {
@@ -15,11 +16,6 @@ export interface BatchPort<T> {
   invalidate(): void;
   applied(): void;
 }
-const nodes = (tree: SemanticTree) => {
-  const result: SemanticNode[] = [], stack = [tree.root];
-  while (stack.length) { const node = stack.pop()!; result.push(node); stack.push(...node.children); }
-  return result;
-};
 const stable = (node: SemanticNode): unknown => {
   const { actionRef: _ref, captureIdentity: _identity, id: _id, children, states, ...rest } = node;
   const { focused: _focused, ...other } = states ?? {};
@@ -28,11 +24,11 @@ const stable = (node: SemanticNode): unknown => {
 /** Only known effects of one supported action may differ; all unrelated semantics fail closed. */
 export function batchChangeAllowed(before: SemanticTree, after: SemanticTree, identity: string, action: BatchAction): boolean {
   if (before.sourceUrl !== after.sourceUrl || before.title !== after.title) return false;
-  const a = nodes(before).filter(node => node.captureIdentity === identity), b = nodes(after).filter(node => node.captureIdentity === identity);
+  const a = collectSemanticNodes(before.root).filter(node => node.captureIdentity === identity), b = collectSemanticNodes(after.root).filter(node => node.captureIdentity === identity);
   if (a.length !== 1 || b.length !== 1 || !b[0]!.actionRef) return false;
   const canonical = (node: SemanticNode, target: SemanticNode, inTarget = false): unknown => {
     // Validation messages are returned in the final full snapshot, but never used as identities.
-    if (['status', 'alert'].includes(node.role) && !nodes({ schemaVersion: 1, root: node }).some(item => item.actionRef || item.editable || ACTION_ROLES.has(item.role))) return undefined;
+    if (['status', 'alert'].includes(node.role) && !collectSemanticNodes(node).some(item => item.actionRef || item.editable || ACTION_ROLES.has(item.role))) return undefined;
     const { actionRef: _ref, captureIdentity: _identity, id: _id, children, states, value, ...rest } = node;
     const { focused: _focused, ...other } = states ?? {};
     const own = node === target;
@@ -69,7 +65,7 @@ export async function executeBatch<T>(command: BatchCommand, initial: ActionSnap
   try {
     await port.validate(); latest = await port.capture();
     if (!latest.tree) { stopReason = 'capture-partial-or-limit'; return result(); }
-    const baseline = nodes(latest.tree);
+    const baseline = collectSemanticNodes(latest.tree.root);
     const planned = original.map(target => baseline.filter(node => node.captureIdentity === target!.captureIdentity));
     // All issued targets must still exist and have unchanged identifying text before any write.
     for (let index = 0; index < planned.length; index++) {
@@ -77,14 +73,14 @@ export async function executeBatch<T>(command: BatchCommand, initial: ActionSnap
       const node = match[0];
       if (match.length !== 1 || !node?.actionRef || !latest.snapshot.targets.has(node.actionRef) || node.role !== old.role || (node.name || undefined) !== old.name || (node.placeholder || undefined) !== old.placeholder ||
         !expectedRole(item, node) || node.states?.disabled || node.states?.readOnly ||
-        item.action === 'select-option' && !nodes({ ...latest.tree, root: node }).some(option => option.role === 'option' && option.actionRef &&
+        item.action === 'select-option' && !collectSemanticNodes(node).some(option => option.role === 'option' && option.actionRef &&
           latest!.snapshot.targets.has(option.actionRef) && option.captureIdentity === optionOriginal[index]?.captureIdentity && option.name === optionOriginal[index]?.name)) {
         actions[index] = { index, status: 'rejected', error: 'target-changed-or-unsupported' }; stopReason = 'preflight-failed'; return result();
       }
     }
     for (let index = 0; index < command.actions.length; index++) {
       const item = command.actions[index]!, old = original[index]!, current = latest;
-      const matches = nodes(current.tree!).filter(node => node.captureIdentity === old.captureIdentity);
+      const matches = collectSemanticNodes(current.tree!.root).filter(node => node.captureIdentity === old.captureIdentity);
       const node = matches[0];
       if (matches.length !== 1 || !node?.actionRef || !current.snapshot.targets.has(node.actionRef) || JSON.stringify(stable(node)) !== JSON.stringify(stable(planned[index]![0]!))) {
         actions[index] = { index, status: 'rejected', error: 'target-changed-or-filtered' }; stopReason = 'target-changed-or-filtered'; break;
@@ -100,12 +96,12 @@ export async function executeBatch<T>(command: BatchCommand, initial: ActionSnap
       // Approval can take time: capture again and compare the entire form before dispatch.
       const fresh = await port.capture(); latest = fresh;
       if (!fresh.tree || !batchChangeAllowed(current.tree!, fresh.tree, old.captureIdentity!, item)) { stopReason = 'page-changed-before-action'; break; }
-      const freshMatches = nodes(fresh.tree).filter(value => value.captureIdentity === old.captureIdentity);
+      const freshMatches = collectSemanticNodes(fresh.tree.root).filter(value => value.captureIdentity === old.captureIdentity);
       const target = freshMatches[0];
       if (freshMatches.length !== 1 || !target?.actionRef || JSON.stringify(stable(target)) !== JSON.stringify(stable(node))) { stopReason = 'target-changed-before-action'; break; }
       let optionRef: string | undefined;
       if (item.action === 'select-option') {
-        const options = nodes({ ...fresh.tree, root: target }).filter(value => value.captureIdentity === optionOriginal[index]?.captureIdentity && value.actionRef && fresh.snapshot.targets.has(value.actionRef));
+        const options = collectSemanticNodes(target).filter(value => value.captureIdentity === optionOriginal[index]?.captureIdentity && value.actionRef && fresh.snapshot.targets.has(value.actionRef));
         if (options.length !== 1) { stopReason = 'option-changed-or-filtered'; break; } optionRef = options[0]!.actionRef;
       }
       const action: ActionCommand = { ...item, snapshotId: fresh.snapshot.snapshotId, elementRef: target.actionRef, ...(optionRef ? { optionRef } : {}) };

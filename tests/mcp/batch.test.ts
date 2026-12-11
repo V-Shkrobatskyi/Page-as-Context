@@ -167,11 +167,14 @@ describe('sequential engine with the real isolated DOM registry and native sette
   it('preserves unknown receipts and coalesces concurrent retries without retaining page content', async () => {
     const f = fixture(), { initial, command } = await f.request(); f.failure({ status: 'outcome-unknown', error: 'outcome-unknown' });
     const ledger = new OperationLedger(), perform = vi.fn(() => executeBatch(command, initial, f.port));
-    const [one, retry] = await Promise.all([ledger.execute('grant', command, perform), ledger.execute('grant', command, perform)]);
-    expect(one.status).toBe('outcome-unknown'); expect(retry.actions).toEqual(one.actions); expect(retry).not.toHaveProperty('snapshot');
+    const [one, other] = await Promise.all([ledger.execute('grant', command, perform), ledger.execute('grant', command, perform)]);
+    expect(one.status).toBe('outcome-unknown'); expect(other.status).toBe(one.status); expect(other.actions).toEqual(one.actions);
+    // Either request can finish hashing first. Only that request receives the snapshot.
+    expect([one, other].filter(result => 'snapshot' in result)).toHaveLength(1);
     expect(perform).toHaveBeenCalledTimes(1); expect(f.inputs[1]!.value).toBe('');
     const reordered = { ...command, actions: command.actions.map(item => Object.fromEntries(Object.entries(item).reverse())) as BatchAction[] };
-    expect((await ledger.execute('grant', reordered, perform)).status).toBe('outcome-unknown');
+    const replay = await ledger.execute('grant', reordered, perform);
+    expect(replay.status).toBe('outcome-unknown'); expect(replay).not.toHaveProperty('snapshot');
     await expect(ledger.execute('grant', { ...command, actions: command.actions.slice(1) }, perform)).rejects.toThrow('operation-id-reused');
   });
   it('stops on cancellation without undoing a known applied write or returning protected context', async () => {

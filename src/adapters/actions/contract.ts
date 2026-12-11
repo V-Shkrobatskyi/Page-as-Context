@@ -19,3 +19,12 @@ export interface ActionSnapshot {
 }
 
 export const ACTION_ROLES = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'checkbox', 'radio', 'switch', 'option']);
+
+export function actionLeaseDelay(lease: ActionLease): number {
+  return Math.max(1, Math.min(lease.expires - Date.now(), 480 * 60000));
+}
+
+export function hasCurrentActionTargets(lease: ActionLease, targets: ActionSnapshot['targets'], command: ActionCommand): boolean {
+  if (lease.expires <= Date.now() || command.snapshotId !== lease.snapshotId || !targets.has(command.elementRef)) return false;
+  return !command.optionRef || targets.has(command.optionRef);
+}

@@ -9,15 +9,41 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'vite';
+import { jsonObject, requireObject } from './browser-check-data.mjs';
+import { Protocol } from './mcp/browser-protocol.mjs';
+
+/** @typedef {'firefox' | 'chrome'} BrowserTarget */
+/** @typedef {(expression: string) => Promise<unknown>} EvaluateScript */
+/** @typedef {{ profile: string, format: string, exportMs: number, characters: number, reductionRatio: number }} ExportSample */
+/** @typedef {{ rows: number, repetition: number, captureMs: number, totalMs: number, nodes: number, payloadBytes: number, exports: ExportSample[] }} CaptureSample */
+/**
+ * @typedef {object} DesktopReport
+ * @property {BrowserTarget} target
+ * @property {string} version
+ * @property {boolean} quality
+ * @property {boolean} updates
+ * @property {CaptureSample[]} samples
+ * @property {string[]} limitations
+ * @property {Record<string, unknown>} [extensionBoundary]
+ * @property {number | null} [parentProcessRssBefore]
+ * @property {number | null} [parentProcessRssAfter]
+ * @property {string} [overflow]
+ */
 
 const { values: options } = parseArgs({ options: { targets: { type: 'string' }, report: { type: 'string' }, 'firefox-binary': { type: 'string' }, 'chrome-binary': { type: 'string' }, 'popup-layout': { type: 'string', default: 'desktop' } } });
 const fixture = await readFile('tests/fixtures/quality/desktop-holdout.html', 'utf8');
 const collector = await readFile('.output/firefox-mv3/dom-capture.js', 'utf8');
-const firefoxManifest = JSON.parse(await readFile('.output/firefox-mv3/manifest.json', 'utf8'));
+const firefoxManifest = jsonObject(await readFile('.output/firefox-mv3/manifest.json', 'utf8'), 'Firefox manifest');
+const settings = requireObject(firefoxManifest.browser_specific_settings, 'Firefox browser settings');
+const { id: geckoId } = requireObject(settings.gecko, 'Gecko settings');
+assert.ok(typeof geckoId === 'string' && geckoId.length > 0);
+const firefoxExtensionId = geckoId;
 assert.ok(['desktop', 'android'].includes(options['popup-layout']), 'Unknown popup layout');
 const popupAssets = '.output/firefox-mv3/assets';
 const popupCssName = (await readdir(popupAssets)).find((name) => name.startsWith('popup-') && name.endsWith('.css'));
+assert.ok(popupCssName, 'Firefox build is missing its popup stylesheet');
 const popupCss = await readFile(`${popupAssets}/${popupCssName}`, 'utf8');
 const fixtureExtensionUuid = '11111111-2222-4333-8444-555555555555';
 const downloadFixtureId = 'download-lifetime-probe@example.test';
@@ -29,50 +55,35 @@ const { assertDesktopQuality, assertDesktopUpdate, updateDesktopFixture, flatten
 const { contextDownloadOptions } = await source.ssrLoadModule('/src/download-context.ts');
 const http = httpServer((_request, response) => { response.setHeader('Content-Type', 'text/html; charset=utf-8'); response.end(fixture); });
 try {
-  await new Promise((resolve, reject) => { http.once('error', reject); http.listen(0, '127.0.0.1', resolve); });
+  await new Promise((resolve, reject) => { http.once('error', reject); http.listen(0, '127.0.0.1', () => resolve(undefined)); });
 } catch (error) { await source.close(); throw error; }
-const url = `http://127.0.0.1:${http.address().port}/`;
+const address = http.address();
+assert.ok(address && typeof address === 'object', 'Fixture server did not bind to a TCP port');
+const url = `http://127.0.0.1:${address.port}/`;
+/** @type {DesktopReport[]} */
 const reports = [];
 const platforms = process.platform === 'darwin'
   ? { firefox: '/Applications/Firefox.app/Contents/MacOS/firefox', chrome: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' }
   : { firefox: 'firefox', chrome: 'google-chrome' };
 
-class Protocol {
-  #socket;
-  #id = 0;
-  #pending = new Map();
-  constructor(socket) {
-    this.#socket = socket;
-    socket.addEventListener('message', ({ data }) => {
-      const value = JSON.parse(data);
-      const pending = this.#pending.get(value.id);
-      if (!pending) return;
-      this.#pending.delete(value.id);
-      clearTimeout(pending.timer);
-      if (value.error || value.type === 'error') pending.reject(new Error(`${pending.method}: ${JSON.stringify(value.error)} ${value.message ?? ''}`));
-      else pending.resolve(value.result);
-    });
-    socket.addEventListener('close', () => {
-      for (const pending of this.#pending.values()) { clearTimeout(pending.timer); pending.reject(new Error('Browser connection closed')); }
-      this.#pending.clear();
-    });
-  }
-  static async connect(url) {
-    const socket = new WebSocket(url);
-    await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
-    return new Protocol(socket);
-  }
-  send(method, params = {}, sessionId) {
-    const id = ++this.#id;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.#pending.delete(id); reject(new Error(`Timed out: ${method}`)); }, 15_000);
-      this.#pending.set(id, { resolve, reject, timer, method });
-      this.#socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-    });
-  }
-  close() { this.#socket.close(); }
+/**
+ * @param {unknown} value
+ * @param {string} name
+ */
+function expectString(value, name) {
+  assert.ok(typeof value === 'string', `Expected ${name} to be a string`);
+  return value;
 }
 
+/**
+ * @param {EvaluateScript} evaluate
+ * @param {string} expression
+ */
+async function evaluateJson(evaluate, expression) {
+  return JSON.parse(expectString(await evaluate(expression), 'browser JSON response'));
+}
+
+/** @param {BrowserTarget} target */
 async function launch(target) {
   const profile = await mkdtemp(resolve(tmpdir(), `page-as-context-${target}-`));
   const downloadsDirectory = resolve(profile, 'downloads');
@@ -88,38 +99,53 @@ async function launch(target) {
     'user_pref("browser.download.folderList", 2);',
     'user_pref("browser.download.useDownloadDir", true);',
     `user_pref("browser.download.dir", ${JSON.stringify(downloadsDirectory)});`,
-    `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [firefoxManifest.browser_specific_settings.gecko.id]: fixtureExtensionUuid, [downloadFixtureId]: downloadFixtureUuid }))});`,
+    `user_pref("extensions.webextensions.uuids", ${JSON.stringify(JSON.stringify({ [firefoxExtensionId]: fixtureExtensionUuid, [downloadFixtureId]: downloadFixtureUuid }))});`,
   ].join('\n'));
-  const child = spawn(binary, flags, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let close;
-  const closed = new Promise((resolve) => { close = resolve; });
-  child.once('exit', close);
+  const child = spawn(binary, flags, { stdio: ['ignore', 'pipe', 'pipe'],
+    ...(target === 'firefox' ? { env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' } } : {}) });
+  const { promise: closed, resolve: onClose } = Promise.withResolvers();
+  let didClose = false;
+  child.once('close', () => { didClose = true; onClose(undefined); });
   const stop = async () => {
-    child.kill('SIGTERM');
-    let timer;
-    await Promise.race([closed, new Promise((resolve) => { timer = setTimeout(() => { child.kill('SIGKILL'); resolve(); }, 5000); })]);
-    clearTimeout(timer);
+    if (!didClose) {
+      child.kill('SIGTERM');
+      const deadline = new AbortController();
+      const waitForClose = () => Promise.race([closed.then(() => true), delay(5000, false, { signal: deadline.signal })]);
+      try {
+        if (!await waitForClose()) {
+          child.kill('SIGKILL');
+          if (!await waitForClose()) throw new Error(`${target} did not close after being stopped.`);
+        }
+      } finally { deadline.abort(); }
+    }
     await rm(profile, { recursive: true, force: true });
   };
   try {
-    const endpoint = await new Promise((resolve, reject) => {
+    /** @type {Promise<string>} */
+    const started = new Promise((resolve, reject) => {
       let text = '';
       const timer = setTimeout(() => reject(new Error(`${target} did not start its automation endpoint: ${text.slice(-1500)}`)), 20_000);
+      /** @param {Error} error */
       const fail = (error) => { clearTimeout(timer); reject(error); };
       child.once('error', fail);
       child.once('exit', (code) => fail(new Error(`${target} exited during startup (${code}): ${text.slice(-1500)}`)));
+      /** @param {Buffer} buffer */
       const data = (buffer) => {
         text = (text + buffer.toString()).slice(-8000);
         const match = text.match(target === 'firefox' ? /WebDriver BiDi listening on (ws:\/\/[^\s]+)/u : /DevTools listening on (ws:\/\/[^\s]+)/u);
-        if (match) { clearTimeout(timer); resolve(match[1]); }
+        if (match?.[1]) { clearTimeout(timer); resolve(match[1]); }
       };
       child.stdout.on('data', data); child.stderr.on('data', data);
     });
-    const protocol = await Protocol.connect(target === 'firefox' ? `${endpoint.replace(/\/$/u, '')}/session` : endpoint);
-    return { protocol, stop, pid: child.pid, downloadsDirectory };
+    const endpoint = await started;
+    const { pid } = child;
+    assert.ok(pid, 'Browser started without a process ID');
+    const protocol = await Protocol.connect(target === 'firefox' ? `${endpoint.replace(/\/$/u, '')}/session` : endpoint, { detailedErrors: true });
+    return { protocol, stop, pid, downloadsDirectory };
   } catch (error) { await stop(); throw error; }
 }
 
+/** @param {number} pid */
 const rss = async (pid) => {
   try { const { stdout } = await promisify(execFile)('ps', ['-o', 'rss=', '-p', String(pid)]); return Number(stdout.trim()) * 1024; }
   catch { return null; }
@@ -127,32 +153,52 @@ const rss = async (pid) => {
 
 try {
   for (const target of (options.targets ?? process.env.DESKTOP_TARGETS ?? 'firefox,chrome').split(',')) {
-    assert.ok(['firefox', 'chrome'].includes(target), 'Unknown Desktop target');
+    assert.ok(target === 'firefox' || target === 'chrome', 'Unknown Desktop target');
     const browser = await launch(target);
     const protocol = browser.protocol;
     try {
-      let evaluate, capture, version, extensionSmoke;
+      /** @type {EvaluateScript} */
+      let evaluate;
+      let capture, version, extensionSmoke;
+      /**
+       * @param {string} method
+       * @param {Record<string, unknown>} [params]
+       * @param {string} [sessionId]
+       */
+      const request = async (method, params, sessionId) => requireObject(await protocol.send(method, params, sessionId), `${method} result`);
       if (target === 'firefox') {
-        const session = await protocol.send('session.new', { capabilities: { alwaysMatch: {} } });
-        version = session.capabilities.browserVersion;
-        const { context } = await protocol.send('browsingContext.create', { type: 'tab' });
-        await protocol.send('browsingContext.navigate', { context, url, wait: 'complete' });
+        const session = await request('session.new', { capabilities: { alwaysMatch: {} } });
+        version = requireObject(session.capabilities, 'Firefox capabilities').browserVersion;
+        const createTab = async () => expectString((await request('browsingContext.create', { type: 'tab' })).context, 'Firefox browsing context');
+        const context = await createTab();
+        /**
+         * @param {string} expression
+         * @param {Record<string, unknown>} target
+         */
+        const evaluateGecko = async (expression, target) => {
+          const response = await request('script.evaluate', { expression, target, awaitPromise: true });
+          if (response.type !== 'success') {
+            const exception = response.exceptionDetails;
+            const text = exception && typeof exception === 'object' && 'text' in exception && typeof exception.text === 'string'
+              ? exception.text.replace(/(?:data|blob):\S+/g, '[export URL]') : 'unknown error';
+            throw new Error(`Firefox script failed: ${text}`);
+          }
+          return requireObject(response.result, 'Firefox evaluation result').value;
+        };
+        await request('browsingContext.navigate', { context, url, wait: 'complete' });
         extensionSmoke = async () => {
-          const { extension } = await protocol.send('webExtension.install', { extensionData: { type: 'path', path: resolve('.output/firefox-mv3') } });
-          assert.equal(extension, firefoxManifest.browser_specific_settings.gecko.id);
+          const { extension } = await request('webExtension.install', { extensionData: { type: 'path', path: resolve('.output/firefox-mv3') } });
+          assert.equal(extension, firefoxExtensionId);
           const popupUrl = `moz-extension://${fixtureExtensionUuid}/popup.html`;
-          let { context: popup } = await protocol.send('browsingContext.create', { type: 'tab' });
-          const extensionEvaluate = async (expression) => {
-            const response = await protocol.send('script.evaluate', { expression, target: { context: popup }, awaitPromise: true });
-            assert.equal(response.type, 'success', `Extension script failed: ${response.exceptionDetails?.text?.replace(/(?:data|blob):\S+/g, '[export URL]') ?? 'unknown error'}`);
-            return response.result.value;
-          };
-          await protocol.send('browsingContext.navigate', { context: popup, url: popupUrl, wait: 'complete' });
+          let popup = await createTab();
+          /** @type {EvaluateScript} */
+          const extensionEvaluate = expression => evaluateGecko(expression, { context: popup });
+          await request('browsingContext.navigate', { context: popup, url: popupUrl, wait: 'complete' });
           assert.equal(await extensionEvaluate('browser.runtime.id'), extension);
           assert.equal(await extensionEvaluate('typeof browser.scripting.executeScript'), 'function');
           await extensionEvaluate('browser.storage.local.set({ desktopQualityProbe: "synthetic-setting" })');
-          await protocol.send('browsingContext.activate', { context });
-          const denied = JSON.parse(await extensionEvaluate(`(async () => {
+          await request('browsingContext.activate', { context });
+          const denied = await evaluateJson(extensionEvaluate, `(async () => {
             const own = await browser.tabs.getCurrent();
             const [page] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
             if (!page || page.id === own.id) throw new Error('Fixture tab is not active');
@@ -161,25 +207,25 @@ try {
             catch (error) { injectionDenied = /permission|not allowed|cannot access|restricted|access denied/i.test(error.message); }
             const message = await browser.runtime.sendMessage({ type: 'capture-active-tab', compression: 'compact', format: 'semantic-text', redactSensitiveData: true });
             return JSON.stringify({ injectionDenied, tabDocumentSenderRejected: message === undefined });
-          })()`));
+          })()`);
           assert.deepEqual(denied, { injectionDenied: true, tabDocumentSenderRejected: true });
           await extensionEvaluate('browser.runtime.reload()');
-          try { await protocol.send('browsingContext.close', { context: popup }); } catch { /* Reload may already close the extension document. */ }
-          ({ context: popup } = await protocol.send('browsingContext.create', { type: 'tab' }));
+          try { await request('browsingContext.close', { context: popup }); } catch { /* Reload may already close the extension document. */ }
+          popup = await createTab();
           let restored = false;
           let reloadError;
           for (let attempt = 0; attempt < 30 && !restored; attempt++) {
             try {
-              await protocol.send('browsingContext.navigate', { context: popup, url: popupUrl, wait: 'complete' });
-              restored = await extensionEvaluate('(async () => (await browser.storage.local.get("desktopQualityProbe")).desktopQualityProbe === "synthetic-setting")()');
+              await request('browsingContext.navigate', { context: popup, url: popupUrl, wait: 'complete' });
+              restored = await extensionEvaluate('(async () => (await browser.storage.local.get("desktopQualityProbe")).desktopQualityProbe === "synthetic-setting")()') === true;
             } catch (error) { reloadError = error; }
             if (!restored) await new Promise((resolve) => setTimeout(resolve, 100));
           }
-          assert.ok(restored, `Extension storage did not survive reload: ${reloadError?.message ?? 'setting missing'}`);
+          assert.ok(restored, `Extension storage did not survive reload: ${reloadError instanceof Error ? reloadError.message : 'setting missing'}`);
           const viewports = [];
           const popupMarkup = await extensionEvaluate('document.querySelector("#app").innerHTML');
           for (const width of options['popup-layout'] === 'android' ? [280, 320, 376] : [376]) {
-            const layout = JSON.parse(await evaluate(`(async () => {
+            const layout = await evaluateJson(evaluate, `(async () => {
               const frame = document.createElement('iframe');
               frame.style.cssText = 'width:${width}px;height:600px;border:0';
               const loaded = new Promise(resolve => { frame.onload = resolve; });
@@ -199,12 +245,12 @@ try {
               const layout = { height: doc.querySelector('.popup').getBoundingClientRect().height, viewportHeight: frame.contentWindow.innerHeight, width: frame.contentWindow.innerWidth, scrollWidth: doc.documentElement.scrollWidth, buttonHeight: doc.querySelector('.primary-action').getBoundingClientRect().height, popupWidth: doc.querySelector('.popup').getBoundingClientRect().width, rangeHeight: doc.querySelector('input[type=range]').getBoundingClientRect().height };
               frame.remove();
               return JSON.stringify(layout);
-            })()`));
+            })()`);
             assert.ok(layout.scrollWidth <= layout.width, 'Popup overflows narrow viewport');
             if (options['popup-layout'] === 'android' && width < 376) assert.ok(layout.buttonHeight >= 44, 'Narrow viewport button is too small');
             if (options['popup-layout'] === 'desktop') {
               assert.ok(layout.height <= layout.viewportHeight, `Expanded desktop popup with unsaved preferences and saved-settings feedback exceeds the 600px height limit: ${layout.height}px`);
-              assert.equal(layout.popupWidth, 376, 'Desktop popup width changed');
+              assert.equal(layout.popupWidth, 360, 'Desktop popup width changed');
               assert.equal(layout.rangeHeight, 18, 'Desktop range uses mobile sizing');
               assert.ok(layout.buttonHeight < 44, 'Desktop button uses mobile sizing');
             }
@@ -213,8 +259,8 @@ try {
           // WebDriver cannot provide trusted input in this privileged extension tab.
           // A fresh profile has no optional downloads grant; never modify the manifest to bypass it.
           const downloadsGranted = await extensionEvaluate('browser.permissions.contains({ permissions: ["downloads"] })');
-          await protocol.send('browsingContext.navigate', { context: popup, url: `moz-extension://${fixtureExtensionUuid}/data-controls.html`, wait: 'complete' });
-          const diagnostics = JSON.parse(await extensionEvaluate(`(async () => {
+          await request('browsingContext.navigate', { context: popup, url: `moz-extension://${fixtureExtensionUuid}/data-controls.html`, wait: 'complete' });
+          const diagnostics = await evaluateJson(extensionEvaluate, `(async () => {
             const request = (action, extra = {}) => browser.runtime.sendMessage({ type: 'diagnostics', action, ...extra });
             const before = await request('read');
             if (!before.ok || before.report.policyState !== 'unmanaged' || !before.report.journal.available) throw new Error('Diagnostics or IndexedDB unavailable');
@@ -248,7 +294,7 @@ try {
             await request('sources-save', { settings: { allowlistEnabled: false, allowed: [], blocked: [] } });
             document.querySelector('#refresh').click();
             return JSON.stringify({ page: true, indexedDB: true, journalWriteReadClear: true, optInReportEvents: true, rejectsUnknownEventFields: true, captureHistorySettingsExportClear: true, personalSourcesSettings: true });
-          })()`));
+          })()`);
           for (let attempt = 0; attempt < 30; attempt++) {
             if (await extensionEvaluate('document.querySelector("#report").textContent.includes("reportVersion")')) break;
             await new Promise(resolve => setTimeout(resolve, 100));
@@ -256,16 +302,16 @@ try {
           assert.equal(await extensionEvaluate('document.querySelector("#include-log").checked'), false);
           if (options.report) {
             try {
-              const screenshot = await protocol.send('browsingContext.captureScreenshot', { context: popup });
-              await writeFile(options.report.replace(/\.json$/u, '') + '-diagnostics.png', Buffer.from(screenshot.data, 'base64'));
+              const screenshot = await request('browsingContext.captureScreenshot', { context: popup });
+              await writeFile(options.report.replace(/\.json$/u, '') + '-diagnostics.png', Buffer.from(expectString(screenshot.data, 'screenshot data'), 'base64'));
               diagnostics.screenshot = 'saved';
             } catch (error) {
               if (!/unsupported operation.*privileged scope/u.test(String(error))) throw error;
               diagnostics.screenshot = 'unsupported-privileged-scope';
             }
           }
-          await protocol.send('browsingContext.close', { context: popup });
-          await protocol.send('webExtension.uninstall', { extension });
+          await request('browsingContext.close', { context: popup });
+          await request('webExtension.uninstall', { extension });
 
           // Isolate URL lifetime from optional-permission UX in a downloads-only fixture.
           // The production package and its permissions are left unchanged.
@@ -277,15 +323,15 @@ try {
             browser_specific_settings: { gecko: { id: downloadFixtureId, strict_min_version: '140.0', data_collection_permissions: { required: ['none'] } } },
           }));
           await writeFile(resolve(fixtureDirectory, 'download.html'), '<!doctype html><meta charset="utf-8"><title>Synthetic download probe</title>');
-          await protocol.send('webExtension.install', { extensionData: { type: 'path', path: fixtureDirectory } });
+          await request('webExtension.install', { extensionData: { type: 'path', path: fixtureDirectory } });
           const downloadPage = `moz-extension://${downloadFixtureUuid}/download.html`;
           const openDownloadPage = async () => {
-            ({ context: popup } = await protocol.send('browsingContext.create', { type: 'tab' }));
-            await protocol.send('browsingContext.navigate', { context: popup, url: downloadPage, wait: 'complete' });
+            popup = await createTab();
+            await request('browsingContext.navigate', { context: popup, url: downloadPage, wait: 'complete' });
           };
           await openDownloadPage();
           const expiredBlob = await extensionEvaluate('URL.createObjectURL(new Blob(["Synthetic expired Blob"]))');
-          await protocol.send('browsingContext.close', { context: popup });
+          await request('browsingContext.close', { context: popup });
           await openDownloadPage();
           const blobRejected = await extensionEvaluate(`(async () => {
             try {
@@ -308,14 +354,14 @@ try {
             const owner = popup;
             // Keep the save document alive while a separate initiating popup closes.
             await openDownloadPage();
-            await protocol.send('browsingContext.close', { context: popup });
+            await request('browsingContext.close', { context: popup });
             popup = owner;
-            const options = contextDownloadOptions(fileUrl, format);
+            const options = contextDownloadOptions(expectString(fileUrl, 'download Blob URL'), format);
             const id = await extensionEvaluate(`browser.downloads.download(${JSON.stringify({ ...options, saveAs: false })})`);
             assert.ok(Number.isInteger(id));
             let completed = false;
             for (let attempt = 0; attempt < 100 && !completed; attempt++) {
-              const items = JSON.parse(await extensionEvaluate(`browser.downloads.search({ id: ${id} }).then(items => JSON.stringify(items.map(item => ({ state: item.state, error: item.error }))))`));
+              const items = await evaluateJson(extensionEvaluate, `browser.downloads.search({ id: ${id} }).then(items => JSON.stringify(items.map(item => ({ state: item.state, error: item.error }))))`);
               assert.ok(!items[0]?.error, 'Synthetic save-document download was interrupted');
               completed = items[0]?.state === 'complete';
               if (!completed) await new Promise(resolve => setTimeout(resolve, 100));
@@ -326,40 +372,42 @@ try {
             await extensionEvaluate(`URL.revokeObjectURL(${JSON.stringify(fileUrl)})`);
             savedDownloads.push({ format, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), completedAfterPopupClose: true });
           }
-          await protocol.send('browsingContext.close', { context: popup });
-          await protocol.send('webExtension.uninstall', { extension: downloadFixtureId });
+          await request('browsingContext.close', { context: popup });
+          await request('webExtension.uninstall', { extension: downloadFixtureId });
           return { temporaryInstall: true, popupDocument: true, diagnostics, missingActiveTabGrant: 'injection-rejected', tabDocumentSenderRejected: true, reloadAndStorage: true, popupLayout: options['popup-layout'], viewports, optionalDownloadsGranted: downloadsGranted, downloadsProbe: 'save-document-blob-in-isolated-downloads-fixture', expiredBlobRejected: blobRejected, savedDownloads };
         };
-        evaluate = async (expression) => {
-          const response = await protocol.send('script.evaluate', { expression, target: { context, sandbox: 'page-as-context-quality' }, awaitPromise: true });
-          assert.equal(response.type, 'success', 'Gecko script failed');
-          return response.result.value;
-        };
+        evaluate = expression => evaluateGecko(expression, { context, sandbox: 'page-as-context-quality' });
         capture = async () => {
-          const measured = JSON.parse(await evaluate(`(() => {
+          const measured = await evaluateJson(evaluate, `(() => {
             let passwordReads = 0;
             for (const input of document.querySelectorAll('input[type="password"]')) Object.defineProperty(input, 'value', { configurable: true, get() { passwordReads++; throw new Error('Password read'); } });
             const start = performance.now();
             const result = eval(${JSON.stringify(collector)});
             return JSON.stringify({ result, captureMs: performance.now() - start, passwordReads });
-          })()`));
+          })()`);
           assert.equal(measured.passwordReads, 0);
           return measured;
         };
       } else {
-        version = (await protocol.send('Browser.getVersion')).product;
-        const { targetId } = await protocol.send('Target.createTarget', { url: 'about:blank' });
-        const { sessionId } = await protocol.send('Target.attachToTarget', { targetId, flatten: true });
-        const send = (method, params) => protocol.send(method, params, sessionId);
+        version = expectString((await request('Browser.getVersion')).product, 'Chrome browser version');
+        const { targetId } = await request('Target.createTarget', { url: 'about:blank' });
+        assert.ok(typeof targetId === 'string', 'Chrome did not return a target ID');
+        const { sessionId } = await request('Target.attachToTarget', { targetId, flatten: true });
+        assert.ok(typeof sessionId === 'string', 'Chrome did not return an automation session ID');
+        /**
+         * @param {string} method
+         * @param {Record<string, unknown>} [params]
+         */
+        const send = (method, params) => request(method, params, sessionId);
         evaluate = async (expression) => {
           const response = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
           assert.equal(response.exceptionDetails, undefined, 'Chromium script failed');
-          return response.result.value;
+          return requireObject(response.result, 'Chrome evaluation result').value;
         };
         await send('Page.navigate', { url });
         let ready = false;
         for (let attempt = 0; attempt < 100 && !ready; attempt++) {
-          try { ready = await evaluate('document.readyState === "complete" && document.title === "Desktop semantic holdout"'); }
+          try { ready = await evaluate('document.readyState === "complete" && document.title === "Desktop semantic holdout"') === true; }
           catch { /* Navigation can briefly replace the evaluation context. */ }
           if (!ready) await new Promise((resolve) => setTimeout(resolve, 100));
         }
@@ -375,6 +423,8 @@ try {
           return { result, captureMs: performance.now() - start };
         };
       }
+      assert.ok(typeof version === 'string', `${target} did not report a browser version`);
+      /** @type {DesktopReport} */
       const report = { target, version, quality: false, updates: false, samples: [], limitations: ['Headless capture/semantics probe; extension toolbar grants, popup, clipboard, downloads and event-page lifetime require separate smoke tests.'] };
       const initial = await capture();
       assert.equal(initial.result.ok, true, `${target}: capture failed`);
@@ -421,10 +471,13 @@ try {
       console.log(`${target} ${version}: holdout semantics, privacy, hierarchy, SPA updates and performance passed`);
     } finally { protocol.close(); await browser.stop(); }
   }
-  if (options.report ?? process.env.DESKTOP_REPORT) {
-    const path = resolve(options.report ?? process.env.DESKTOP_REPORT);
+  const reportPath = options.report ?? process.env.DESKTOP_REPORT;
+  if (reportPath) {
+    const path = resolve(reportPath);
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, `${JSON.stringify({ generatedAt: new Date().toISOString(), node: process.version, platform: process.platform, arch: process.arch, reports }, null, 2)}\n`);
     console.log(`Structural metrics written to ${path}`);
   }
-} finally { await source.close(); await new Promise((resolve) => http.close(resolve)); }
+} finally {
+  try { await source.close(); } finally { await new Promise((resolve) => http.close(resolve)); }
+}

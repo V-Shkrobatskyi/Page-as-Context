@@ -44,3 +44,4 @@ artifacts/extension/
 
 # Python packaging tool cache
 __pycache__/
+.quality/
