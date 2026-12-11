@@ -48,6 +48,13 @@ beforeEach(() => {
 afterEach(async () => { mocks.api.tabs.onRemoved.emit(42); await vi.runAllTimersAsync(); vi.useRealTimers(); vi.unstubAllEnvs(); });
 const flush = async () => { for (let index = 0; index < 25; index++) await Promise.resolve(); };
 
+function expectCompletedSession() {
+  expect(active.postMessage).toHaveBeenCalledWith({ type: 'complete' });
+  expect(active.disconnect).toHaveBeenCalledOnce();
+  expect(mocks.api.runtime.onConnect.listeners.size).toBe(0);
+  expect(mocks.api.tabs.onUpdated.listeners.size).toBe(0);
+}
+
 describe('background-owned selection sessions', () => {
   it('reuses an existing Firefox download grant without requesting a required permission again', async () => {
     vi.stubEnv('BROWSER', 'firefox');
@@ -80,10 +87,7 @@ describe('background-owned selection sessions', () => {
     expect(active.postMessage).not.toHaveBeenCalledWith({ type: 'complete' });
     expect(active.disconnect).not.toHaveBeenCalled();
     active.onMessage.emit({ type: 'copied', operation: reply.operation }); await flush();
-    expect(active.postMessage).toHaveBeenCalledWith({ type: 'complete' });
-    expect(active.disconnect).toHaveBeenCalledOnce();
-    expect(mocks.api.runtime.onConnect.listeners.size).toBe(0);
-    expect(mocks.api.tabs.onUpdated.listeners.size).toBe(0);
+    expectCompletedSession();
     expect(mocks.preview).not.toHaveBeenCalled(); expect(mocks.save).not.toHaveBeenCalled();
   });
 
@@ -94,10 +98,7 @@ describe('background-owned selection sessions', () => {
     expect(mocks.save.mock.calls[0]![0].content).not.toContain('<web_page>');
     expect(mocks.save.mock.calls[0]![0].content).toContain('Element: Selected block <div>');
     expect(mocks.preview).not.toHaveBeenCalled();
-    expect(active.postMessage).toHaveBeenCalledWith({ type: 'complete' });
-    expect(active.disconnect).toHaveBeenCalledOnce();
-    expect(mocks.api.runtime.onConnect.listeners.size).toBe(0);
-    expect(mocks.api.tabs.onUpdated.listeners.size).toBe(0);
+    expectCompletedSession();
   });
 
   it('keeps the picker session until Save accepts the export and allows retry after a failed handoff', async () => {

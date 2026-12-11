@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { browser } from 'wxt/browser';
 import type { SemanticNode } from '../../core/model';
-import { ACTION_ROLES, type ActionCommand, type ActionLease, type ActionOutcome, type ActionSnapshot } from '../actions/contract';
+import { ACTION_ROLES, actionLeaseDelay, hasCurrentActionTargets, type ActionCommand, type ActionLease, type ActionOutcome, type ActionSnapshot } from '../actions/contract';
 import { domOperation } from '../actions/dom-operation';
 import { ACTION_SENSITIVE_PATTERN } from '../actions/sensitive';
 
@@ -47,7 +47,7 @@ export function createDomActionRegistry(doc: Document) {
     if (!session) {
       for (const [id, value] of sessions) if (value.lease.owner === lease.owner || value.lease.expires <= Date.now()) release(id);
       if (sessions.size >= 32) return;
-      session = { lease, root: new WeakRef(doc.documentElement), url: doc.location.href, nodes: new Map(), timer: setTimeout(() => release(lease.snapshotId), Math.max(1, Math.min(lease.expires - Date.now(), 480 * 60000))) };
+      session = { lease, root: new WeakRef(doc.documentElement), url: doc.location.href, nodes: new Map(), timer: setTimeout(() => release(lease.snapshotId), actionLeaseDelay(lease)) };
       sessions.set(lease.snapshotId, session);
     }
     if (session.nodes.size >= 10000) return;
@@ -70,10 +70,10 @@ export function createFirefoxActionSnapshot(tabId: number, lease: ActionLease): 
     if (disposed) return; disposed = true; clearTimeout(timer); targets.clear(); snapshot.scopeTree = undefined;
     void browser.scripting.executeScript({ target: { tabId, allFrames: true }, world: 'ISOLATED', func: dispatchDomAction, args: [{ mode: 'release', lease }] }).catch(() => {});
   };
-  const timer = setTimeout(dispose, Math.max(1, Math.min(lease.expires - Date.now(), 480 * 60000)));
+  const timer = setTimeout(dispose, actionLeaseDelay(lease));
   const targets: ActionSnapshot['targets'] = new Map();
-  const run = async (command: ActionCommand, signal: AbortSignal, authorize: () => Promise<void>): Promise<ActionOutcome> => {
-    if (disposed || lease.expires <= Date.now() || command.snapshotId !== lease.snapshotId || !targets.has(command.elementRef) || command.optionRef && !targets.has(command.optionRef)) return { status: 'rejected', error: 'stale-snapshot' };
+  const run: ActionSnapshot['run'] = async (command, signal, authorize) => {
+    if (disposed || !hasCurrentActionTargets(lease, targets, command)) return { status: 'rejected', error: 'stale-snapshot' };
     let dispatched = false;
     const wait = <T>(promise: Promise<T>) => new Promise<T>((resolve, reject) => {
       const abort = () => finish(undefined as T, new Error('cancelled'));

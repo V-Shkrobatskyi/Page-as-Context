@@ -152,7 +152,7 @@ function quote(value: string): string {
   return JSON.stringify(value).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029');
 }
 function escape(value: string, format: Format): string {
-  return format === 'markdown' ? value.replace(/[\\`*_{}\[\]()<>#+\-.!|]/gu, '\\$&') : value;
+  return format === 'markdown' ? value.replace(/[\\`*_{}[\]()<>#+\-.!|]/gu, '\\$&') : value;
 }
 function literal(value: string, dictionary: Dictionary): string {
   return dictionary.strings.get(value) ?? quote(value);

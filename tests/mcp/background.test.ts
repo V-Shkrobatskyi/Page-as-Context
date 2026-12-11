@@ -946,16 +946,23 @@ it('does not renew after failed reads and rejects access after inactivity expiry
   expect((await call('read_page_context', { connectionId: initial.connectionId })).error).toBe('request-rejected');
 });
 
-it.each(['applied', 'rejected', 'outcome-unknown'] as const)('renews Write only after an applied action: %s', async outcome => {
-  vi.useFakeTimers(); writeMode(true); await automaticClient();
+async function prepareAutomaticWriteAction() {
+  writeMode(true);
+  await automaticClient();
   fixture.stored['mcp-settings-v1'] = { ...(fixture.stored['mcp-settings-v1'] as object), writeApproval: 'session' };
   await share('write');
   const connectionId = (await call('list_shared_tabs')).tabs[0].connectionId;
-  const snapshot = await call('read_page_context', { connectionId });
+  const { snapshotId } = await call('read_page_context', { connectionId });
+  return { connectionId, snapshotId };
+}
+
+it.each(['applied', 'rejected', 'outcome-unknown'] as const)('renews Write only after an applied action: %s', async outcome => {
+  vi.useFakeTimers();
+  const { connectionId, snapshotId } = await prepareAutomaticWriteAction();
   const initial = (await call('get_connection_status', { connectionId })).expiresAt;
   vi.setSystemTime(Date.now() + 10 * 60000);
   fixture.action.mockResolvedValueOnce({ status: outcome });
-  const command = { connectionId, snapshotId: snapshot.snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() };
+  const command = { connectionId, snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() };
   expect((await call('click_element', command)).status).toBe(outcome);
   const expires = (await call('get_connection_status', { connectionId })).expiresAt;
   if (outcome === 'applied') expect(expires).toBeGreaterThan(initial + 9 * 60000);
@@ -1003,27 +1010,22 @@ it('keeps Manual session expiry fixed after a successful read', async () => {
 });
 
 it('renews an applied action even if its post-action capture fails', async () => {
-  vi.useFakeTimers(); writeMode(true); await automaticClient();
-  fixture.stored['mcp-settings-v1'] = { ...(fixture.stored['mcp-settings-v1'] as object), writeApproval: 'session' };
-  await share('write'); const connectionId = (await call('list_shared_tabs')).tabs[0].connectionId;
-  const snapshot = await call('read_page_context', { connectionId });
+  vi.useFakeTimers();
+  const { connectionId, snapshotId } = await prepareAutomaticWriteAction();
   const initial = (await call('get_connection_status', { connectionId })).expiresAt;
   vi.setSystemTime(Date.now() + 10 * 60000); fixture.capture.mockRejectedValueOnce(new Error('capture-unavailable'));
-  const result = await call('click_element', { connectionId, snapshotId: snapshot.snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() });
+  const result = await call('click_element', { connectionId, snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() });
   expect(result.status).toBe('applied'); expect(result.snapshotUnavailable).toBe('post-action-capture-unavailable');
   expect((await call('get_connection_status', { connectionId })).expiresAt).toBeGreaterThan(initial + 9 * 60000);
 });
 
 it('does not revive Off when an in-flight applied action completes late', async () => {
-  writeMode(true); await automaticClient();
-  fixture.stored['mcp-settings-v1'] = { ...(fixture.stored['mcp-settings-v1'] as object), writeApproval: 'session' };
-  await share('write'); const connectionId = (await call('list_shared_tabs')).tabs[0].connectionId;
-  const snapshot = await call('read_page_context', { connectionId });
+  const { connectionId, snapshotId } = await prepareAutomaticWriteAction();
   let finish!: (value: unknown) => void;
   fixture.action.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const state = await controller.ui({ action: 'read' }, page);
   port.onMessage.emit({ type: 'request', id: crypto.randomUUID(), instanceId: state.instanceId, browser: 'chrome', credentialId: 'synthetic_client_001', credentialSecret: 'a'.repeat(43),
-    request: { tool: 'click_element', arguments: { connectionId, snapshotId: snapshot.snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() } } });
+    request: { tool: 'click_element', arguments: { connectionId, snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() } } });
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
   await share('off'); finish({ status: 'applied' });
   await vi.waitFor(() => expect(fixture.snapshots[0].dispose).toHaveBeenCalled());
@@ -1052,6 +1054,22 @@ it('distinguishes an unavailable approval tab from a human denial', async () => 
   fixture.api.tabs.create.mockRejectedValueOnce(new Error('No window available'));
   const result = await call('click_element', { connectionId, snapshotId: snapshot.snapshotId, elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID() });
   expect(result).toMatchObject({ status: 'rejected', error: 'approval-unavailable' });
+  expect(fixture.action).not.toHaveBeenCalled();
+});
+
+it('cancels a pending write when its approval tab navigates away', async () => {
+  writeMode();
+  const connectionId = (await connect(true)).connectionId;
+  const snapshot = await call('read_page_context', { connectionId });
+  const result = call('click_element', {
+    connectionId, snapshotId: snapshot.snapshotId,
+    elementRef: '11111111-1111-4111-8111-111111111111', operationId: crypto.randomUUID(),
+  });
+  await vi.waitFor(() => expect(fixture.api.tabs.create).toHaveBeenCalledWith(
+    expect.objectContaining({ url: expect.stringContaining('/mcp-approval.html#') }),
+  ));
+  fixture.api.tabs.onUpdated.emit(9, { url: 'https://other.test/' });
+  expect(await result).toMatchObject({ status: 'rejected', error: 'approval-denied' });
   expect(fixture.action).not.toHaveBeenCalled();
 });
 

@@ -1,19 +1,12 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 import { installMcpPopup } from '@/src/mcp/popup';
-
-
-import { isManaged } from '@/src/policy/model';
-
-import { readPolicy, checkPolicy, watchPolicy, policyMessage, type PolicyContext, type PolicySnapshot } from '@/src/policy/runtime';
-import { assertAction, formats, levels, redactionMode, resolvePreferences, PolicyError } from '@/src/policy/model';
-import { openPreview } from '@/src/preview-session';
+import { readPolicy, checkPolicy, watchPolicy, policyMessage, type PolicySnapshot } from '@/src/policy/runtime';
+import { assertAction, formats, isManaged, levels, resolvePreferences, PolicyError, type ExportPreferences } from '@/src/policy/model';
 import { PICKER_START } from '@/src/element-picker-protocol';
 import { captureWarningText } from '@/src/preview-message';
-import { openFirefoxSave } from '@/src/firefox-save';
 import { installTouchButtonFeedback } from '@/src/touch-button-feedback';
 import '@popup-style.css';
-import { technicalEvent } from '@/src/diagnostics/client';
 import { browser } from 'wxt/browser';
 
 import {
@@ -21,44 +14,14 @@ import {
   type CompressionLevel,
   type SupportedExportFormat,
 } from '@/src/core';
-import { CAPTURE_ACTIVE_TAB_MESSAGE, isCaptureActiveTabResponse, type CaptureActiveTabRequest } from '@/src/capture-message';
-import { wrapClipboardContext } from '@/src/clipboard-context';
-import { saveContextFile } from '@/src/save-context';
 import { installFrameAccessToggle, type FrameAccessToggle } from '@/src/firefox-frame-access';
-
-type ExportAction = 'copy' | 'save' | 'preview';
-type StoredPopupSettings = {
-  compression?: CompressionLevel;
-  format?: SupportedExportFormat;
-  redactSensitiveData?: boolean;
-};
-
-const POPUP_SETTINGS_KEY = 'popup-settings';
-
-const ERROR_MESSAGES: Record<string, string> = {
-  'unsupported-page': 'This browser page cannot be captured. Open a regular web page and try again.',
-  'permission-denied': 'The browser denied access to this page.',
-  'debugger-busy': 'Chrome debugging is already in use for this tab. Close DevTools and try again.',
-  'invalid-tree': 'The browser returned an invalid semantic tree. Try again.',
-  'capture-failed': 'Unable to capture this page’s semantic structure. Try again.',
-  'capture-unavailable': 'Page capture is not available in this build yet.',
-  'capture-limit': 'This page exceeds the capture limits. Try a smaller page.',
-  'capture-timeout': 'Page capture took too long. Try again.',
-  'page-changed': 'The page changed during capture. Wait for it to finish loading and try again.',
-  'copy-failed': 'Unable to copy the page context. Check browser clipboard access and try again.',
-  'preview-failed': 'Unable to open the preview. Keep the popup open until the editor is ready and try again.',
-  'redaction-settings': 'Unable to load redaction filters. Open Filters to reload or restore them.',
-  'save-failed': 'Unable to save the page context. Try again.',
-};
+import { editableExportPreferences, POPUP_SETTINGS_KEY, readPopupPreferences, savePopupPreferences } from '@/src/popup-settings';
+import { runPopupExport, SAVE_UNAVAILABLE_MESSAGE, UNSUPPORTED_PAGE_MESSAGE, type ExportAction } from './export';
 
 const FORMAT_LABELS: Record<SupportedExportFormat, string> = {
   'semantic-text': 'Semantic Text',
   markdown: 'Markdown',
 };
-
-function selectedFormat(value: string): SupportedExportFormat {
-  return value === 'markdown' ? 'markdown' : 'semantic-text';
-}
 
 function formatMetrics(
   characterCount: number,
@@ -72,14 +35,6 @@ function formatMetrics(
   const countLabel = action === 'copy' ? 'characters copied' : 'characters';
   const reductionLabel = action === 'copy' ? `context ${reduction}` : reduction;
   return `${characterCount} ${countLabel} · ~${approximateTokenCount} tokens · ${reductionLabel} · ${redactions}.`;
-}
-
-async function saveContext(content: string, format: SupportedExportFormat, context: PolicyContext): Promise<void> {
-  if (firefox) {
-    await openFirefoxSave(content, format, context);
-    return;
-  }
-  await saveContextFile(content, format, undefined, context);
 }
 
 document.querySelector<HTMLDivElement>('#app')!.innerHTML = `
@@ -164,13 +119,13 @@ function updateSaveAvailability(): void {
   saveLabel.textContent = canSave ? 'Save to file' : 'Save unavailable';
   saveButton.title = canSave && firefox
     ? 'Firefox asks for download permission the first time you save a file.'
-    : canSave ? '' : 'Saving files is unavailable in this browser. Use Copy context.';
+    : canSave ? '' : SAVE_UNAVAILABLE_MESSAGE;
   applyPolicyControls();
 }
 if (!canSave) {
   saveButton.disabled = true;
   saveLabel.textContent = 'Save unavailable';
-  saveButton.title = 'Saving files is unavailable in this browser. Use Copy context.';
+  saveButton.title = SAVE_UNAVAILABLE_MESSAGE;
 }
 const status = document.querySelector<HTMLParagraphElement>('.status')!;
 const metrics = document.querySelector<HTMLParagraphElement>('.metrics')!;
@@ -186,18 +141,14 @@ const controls = [
 ];
 
 let policySnapshot: PolicySnapshot | undefined;
-let personalSettings: StoredPopupSettings = {};
-let savedSettings: StoredPopupSettings = {};
+let personalSettings: Partial<ExportPreferences> = {};
+let savedSettings: Partial<ExportPreferences> = {};
 let preferencesSavePending = false;
 
 function preferencesChanged(): boolean {
   if (!policySnapshot || !formats(policySnapshot.policy).length || !levels(policySnapshot.policy).length) return false;
   const saved = resolvePreferences(policySnapshot.policy, savedSettings);
-  const current = resolvePreferences(policySnapshot.policy, {
-    compression: selectedRangeCompression(compression.value),
-    format: selectedFormat(markdownFormat.checked ? 'markdown' : 'semantic-text'),
-    redactSensitiveData: redactSensitiveData.checked,
-  });
+  const current = resolvePreferences(policySnapshot.policy, currentPreferences());
   return current.compression !== saved.compression || current.format !== saved.format
     || current.redactSensitiveData !== saved.redactSensitiveData;
 }
@@ -223,12 +174,12 @@ function applyPolicyControls(): void {
   blocked(previewButton, unavailable || p.PreviewAllowed === false, p.PreviewAllowed === false ? 'Preview is disabled by your administrator.' : 'Export is disabled by your administrator.');
   blocked(customizeButton, p.FilterSettingsAllowed === false, 'Filter settings are disabled by your administrator.');
   blocked(selectElementButton, unavailable || p.ElementPickerAllowed === false, 'Element selection is disabled by your administrator.');
-  blocked(compression, !!p.ForcedCompression || levels(p).length <= 1, 'Compression is managed by your organization.');
-  blocked(semanticTextFormat, !!p.ForcedExportFormat || !formats(p).includes('semantic-text') || formats(p).length <= 1, 'Export format is managed by your organization.');
-  blocked(markdownFormat, !!p.ForcedExportFormat || !formats(p).includes('markdown') || formats(p).length <= 1, 'Export format is managed by your organization.');
-  blocked(redactSensitiveData, redactionMode(p) !== 'user-controlled', 'Redaction is managed by your organization.');
-  const editable = (!p.ForcedCompression && levels(p).length > 1) || (!p.ForcedExportFormat && formats(p).length > 1) || redactionMode(p) === 'user-controlled';
-  blocked(saveSettingsButton, p.UserPreferencesSaveAllowed === false || !editable, 'Saving preferences is managed by your organization.');
+  const editable = editableExportPreferences(p);
+  blocked(compression, !editable.compression, 'Compression is managed by your organization.');
+  blocked(semanticTextFormat, !editable.format || !formats(p).includes('semantic-text'), 'Export format is managed by your organization.');
+  blocked(markdownFormat, !editable.format || !formats(p).includes('markdown'), 'Export format is managed by your organization.');
+  blocked(redactSensitiveData, !editable.redactSensitiveData, 'Redaction is managed by your organization.');
+  blocked(saveSettingsButton, p.UserPreferencesSaveAllowed === false || !Object.values(editable).some(Boolean), 'Saving preferences is managed by your organization.');
   saveSettingsButton.disabled ||= !changed;
 }
 async function refreshPolicy(): Promise<void> {
@@ -265,9 +216,11 @@ function rememberSelection(): void {
     metrics.textContent = '';
   }
   const p = policySnapshot.policy;
-  if (!p.ForcedCompression && levels(p).length > 1) personalSettings.compression = selectedRangeCompression(compression.value);
-  if (!p.ForcedExportFormat && formats(p).length > 1) personalSettings.format = selectedFormat(markdownFormat.checked ? 'markdown' : 'semantic-text');
-  if (redactionMode(p) === 'user-controlled') personalSettings.redactSensitiveData = redactSensitiveData.checked;
+  const editable = editableExportPreferences(p);
+  const preferences = currentPreferences();
+  if (editable.compression) personalSettings.compression = preferences.compression;
+  if (editable.format) personalSettings.format = preferences.format;
+  if (editable.redactSensitiveData) personalSettings.redactSensitiveData = preferences.redactSensitiveData;
   const effective = resolvePreferences(p, personalSettings);
   compression.value = String(COMPRESSION_VALUES.indexOf(effective.compression)); updateCompressionControl();
   applyPolicyControls();
@@ -313,6 +266,14 @@ function selectedRangeCompression(value: string): CompressionLevel {
   return COMPRESSION_VALUES[index] ?? DEFAULT_COMPRESSION_LEVEL;
 }
 
+function currentPreferences(): ExportPreferences {
+  return {
+    compression: selectedRangeCompression(compression.value),
+    format: markdownFormat.checked ? 'markdown' : 'semantic-text',
+    redactSensitiveData: redactSensitiveData.checked,
+  };
+}
+
 function updateCompressionControl(): void {
   const minimum = Number.parseFloat(compression.min);
   const maximum = Number.parseFloat(compression.max);
@@ -324,15 +285,10 @@ function updateCompressionControl(): void {
   compression.setAttribute('aria-valuetext', selectedRangeCompression(compression.value));
 }
 
-function readSettings(value: unknown): StoredPopupSettings | undefined {
-  if (typeof value !== 'object' || value === null) return undefined;
-  return value as StoredPopupSettings;
-}
-
 async function loadSettings(): Promise<void> {
   try {
     const stored = await browser.storage.local.get(POPUP_SETTINGS_KEY);
-    const settings = readSettings(stored[POPUP_SETTINGS_KEY]);
+    const settings = readPopupPreferences(stored[POPUP_SETTINGS_KEY]);
     personalSettings = settings ?? {};
     savedSettings = { ...personalSettings };
     if (settings === undefined) return;
@@ -356,20 +312,9 @@ async function saveSettings(): Promise<void> {
   if (exportPending || preferencesSavePending || frameAccessToggle?.pending || !preferencesChanged()) return;
   preferencesSavePending = true;
   applyPolicyControls();
-  const settings: Required<StoredPopupSettings> = {
-    compression: selectedRangeCompression(compression.value),
-    format: markdownFormat.checked ? 'markdown' : 'semantic-text',
-    redactSensitiveData: redactSensitiveData.checked,
-  };
+  const settings = currentPreferences();
   try {
-    const { policy } = await readPolicy();
-    if (policy.UserPreferencesSaveAllowed === false) throw new PolicyError('Saving preferences is disabled by your administrator.');
-    const previous = await browser.storage.local.get(POPUP_SETTINGS_KEY);
-    const saved = { ...readSettings(previous[POPUP_SETTINGS_KEY]) };
-    if (!policy.ForcedCompression && levels(policy).length > 1) saved.compression = settings.compression;
-    if (!policy.ForcedExportFormat && formats(policy).length > 1) saved.format = settings.format;
-    if (redactionMode(policy) === 'user-controlled') saved.redactSensitiveData = settings.redactSensitiveData;
-    await browser.storage.local.set({ [POPUP_SETTINGS_KEY]: saved });
+    const saved = await savePopupPreferences(settings);
     personalSettings = saved;
     savedSettings = { ...saved };
     showFeedback('Settings saved for future popup openings.');
@@ -409,7 +354,7 @@ if (otherSiteFrames) frameAccessToggle = installFrameAccessToggle(otherSiteFrame
 
 async function exportPageContext(action: ExportAction): Promise<void> {
   if (action === 'save' && !canSave) {
-    showFeedback('Saving files is unavailable in this browser. Use Copy context.');
+    showFeedback(SAVE_UNAVAILABLE_MESSAGE);
     return;
   }
   if (exportPending || frameAccessToggle?.pending) return;
@@ -420,89 +365,27 @@ async function exportPageContext(action: ExportAction): Promise<void> {
   exportPending = true;
   frameAccessToggle?.setPending(true);
   setPending(true, action);
-  let destinationStarted = false;
   try {
-    // Request from the click handler before awaiting capture, preserving the user gesture.
-    if (action === 'save' && firefox) {
-      const granted = await browser.permissions.request({ permissions: ['downloads'] });
-      if (!granted) {
-        technicalEvent({ code: 'download-complete', result: 'error', reason: 'permission-denied' });
-        showFeedback('Download permission was not granted. Use Copy or try Save again.');
-        return;
-      }
-      if (typeof browser.downloads?.download !== 'function') {
-        showFeedback('Saving files is unavailable in this browser. Use Copy context.');
-        return;
-      }
-    }
-    const exportFormat = selectedFormat(markdownFormat.checked ? 'markdown' : 'semantic-text');
-    const request: CaptureActiveTabRequest = {
-      type: CAPTURE_ACTIVE_TAB_MESSAGE,
-      compression: selectedRangeCompression(compression.value),
-      format: exportFormat,
-      redactSensitiveData: redactSensitiveData.checked,
-    };
-    const context = { ...request, operationId: undefined as string | undefined, policyRevision: policySnapshot?.revision };
-    await checkPolicy(action, context);
-    const response = await browser.runtime.sendMessage(request);
-    if (!isCaptureActiveTabResponse(response)) {
-      showFeedback(ERROR_MESSAGES['capture-failed']!);
+    const result = await runPopupExport(action, firefox, () => ({ ...currentPreferences(), policyRevision: policySnapshot?.revision }));
+    if (result.kind === 'notice') {
+      showFeedback(result.message);
       return;
     }
-    if (!response.ok) {
-      showFeedback(response.error.code === 'policy-blocked' ? response.error.message : ERROR_MESSAGES[response.error.code] ?? ERROR_MESSAGES['capture-failed']!);
-      return;
-    }
-
-    context.policyRevision = response.policyRevision;
-    context.operationId = response.operationId;
-    await checkPolicy(action, context);
-    const result = response.export;
-    let characterCount = result.characterCount;
-    let approximateTokenCount = result.approximateTokenCount;
-    destinationStarted = true;
-    if (action === 'preview') {
-      await openPreview({
-        operationId: response.operationId, policyRevision: response.policyRevision, content: result.serialized.content, compression: request.compression, format: exportFormat,
-        redactSensitiveData: request.redactSensitiveData, redactionCount: result.redactionCount,
-        reductionRatio: result.reductionRatio,
-        warnings: response.warnings ?? [],
-      });
+    if (result.kind === 'preview') {
       showFeedback('Preview opened. Nothing has been copied.');
       window.close();
       return;
     }
-    if (action === 'copy') {
-      const content = wrapClipboardContext(result.serialized.content, request.compression);
-      await navigator.clipboard.writeText(content);
-      technicalEvent({ code: 'clipboard-complete', result: 'success', operation: response.operationId });
-      characterCount = content.length;
-      approximateTokenCount = Math.ceil(characterCount / 4);
-      showFeedback(`Copied ${FORMAT_LABELS[exportFormat]}.`);
-    } else {
-      await saveContext(result.serialized.content, exportFormat, context);
-      showFeedback(firefox ? 'Saving file in a separate tab.' : `Saved ${FORMAT_LABELS[exportFormat]} file.`);
-    }
-    const captureWarnings = response.warnings ?? [];
-    const suggestFrameAccess = !!otherSiteFrames && !otherSiteFrames.checked
-      && captureWarnings.includes('embedded-frames-partial');
+    const format = FORMAT_LABELS[result.format];
+    showFeedback(action === 'copy' ? `Copied ${format}.` : firefox ? 'Saving file in a separate tab.' : `Saved ${format} file.`);
+    const suggestFrameAccess = !!otherSiteFrames && !otherSiteFrames.checked && result.warnings.includes('embedded-frames-partial');
     otherSiteFrames?.setAttribute('data-capture-hint', String(suggestFrameAccess));
     const warnings = firefox && suggestFrameAccess
       ? ['Some frames skipped. Enable other-site frames and capture again.',
-        captureWarningText(captureWarnings.filter(code => code !== 'embedded-frames-partial'))].filter(Boolean).join(' ')
-      : captureWarningText(captureWarnings, false);
-    metrics.textContent = formatMetrics(
-      characterCount,
-      approximateTokenCount,
-      result.reductionRatio,
-      result.redactionCount,
-      action,
-    ) + (warnings ? ` ${warnings}` : '');
-  } catch (error) {
-    if (destinationStarted) technicalEvent({ code: action === 'copy' ? 'clipboard-complete' : action === 'preview' ? 'preview-transfer' : 'download-complete', result: 'error', reason: error instanceof PolicyError ? 'policy-blocked' : 'failed' });
-    showFeedback(error instanceof PolicyError ? policyMessage(error) : ERROR_MESSAGES[
-      destinationStarted ? (action === 'preview' ? 'preview-failed' : action === 'copy' ? 'copy-failed' : 'save-failed') : 'capture-failed'
-    ]!);
+        captureWarningText(result.warnings.filter(code => code !== 'embedded-frames-partial'))].filter(Boolean).join(' ')
+      : captureWarningText(result.warnings, false);
+    metrics.textContent = formatMetrics(result.characterCount, result.approximateTokenCount, result.reductionRatio, result.redactionCount, action)
+      + (warnings ? ` ${warnings}` : '');
   } finally {
     exportPending = false;
     frameAccessToggle?.setPending(false);
@@ -527,12 +410,8 @@ selectElementButton.addEventListener('click', async () => {
   showFeedback('Starting element selection…');
   try {
     if (!policySnapshot) throw new PolicyError('Organization policies are not ready. Retry loading them.');
-    await checkPolicy('picker', { compression: selectedRangeCompression(compression.value), format: selectedFormat(markdownFormat.checked ? 'markdown' : 'semantic-text'), redactSensitiveData: redactSensitiveData.checked, policyRevision: policySnapshot.revision });
-    const response = await browser.runtime.sendMessage({ type: PICKER_START,
-      compression: selectedRangeCompression(compression.value),
-      format: selectedFormat(markdownFormat.checked ? 'markdown' : 'semantic-text'),
-      redactSensitiveData: redactSensitiveData.checked,
-    });
+    await checkPolicy('picker', { ...currentPreferences(), policyRevision: policySnapshot.revision });
+    const response = await browser.runtime.sendMessage({ type: PICKER_START, ...currentPreferences() });
     if (response?.ok === true) window.close();
     else showFeedback(typeof response?.error?.message === 'string' ? response.error.message : 'Unable to start element selection. Try again.');
   } catch (error) { showFeedback(error instanceof PolicyError ? policyMessage(error) : 'Unable to start element selection. Try again.'); }
@@ -579,7 +458,7 @@ mcpConnect?.addEventListener('click', () => {
   void browser.runtime.sendMessage({ type: 'mcp-ui-v1', action: 'source' }).then(result => {
     if (result?.ok) window.close(); else {
       mcpConnect.disabled = false;
-      showFeedback(result?.code === 'unsupported-page' ? ERROR_MESSAGES['unsupported-page']! : 'MCP is unavailable for this page or organization policy.');
+      showFeedback(result?.code === 'unsupported-page' ? UNSUPPORTED_PAGE_MESSAGE : 'MCP is unavailable for this page or organization policy.');
     }
   }, () => { mcpConnect.disabled = false; showFeedback('Unable to open MCP settings.'); });
 });

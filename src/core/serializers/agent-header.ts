@@ -9,7 +9,7 @@ export function renderAgentHeader(tree: SemanticTree, lines: string[], options: 
   if (options.profile !== 'agent-context') return false;
   const emit = (label: string, value: string) => {
     const text = JSON.stringify(value).replace(/\u2028/gu, '\\u2028').replace(/\u2029/gu, '\\u2029');
-    lines.push(markdown ? `**${label}:** ${text.replace(/[\\`*_{}\[\]()<>#+\-.!|]/gu, '\\$&')}` : `${label}: ${text}`);
+    lines.push(markdown ? `**${label}:** ${text.replace(/[\\`*_{}[\]()<>#+\-.!|]/gu, '\\$&')}` : `${label}: ${text}`);
   };
   if (tree.title !== undefined && tree.root.name !== tree.title) emit('Page', tree.title);
   if (tree.sourceUrl !== undefined && tree.root.href !== tree.sourceUrl) emit('URL', tree.sourceUrl);

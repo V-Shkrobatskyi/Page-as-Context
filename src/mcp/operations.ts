@@ -1,25 +1,18 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 import type { ActionCommand, ActionOutcome } from '../adapters/actions/contract';
-import { validateToolArguments } from '../../helper/src/catalog.mjs';
+import { SINGLE_WRITE_ACTIONS, validateToolArguments } from '../../helper/src/catalog.mjs';
 export type BatchAction = { action: 'fill'; elementRef: string; text: string } | { action: 'select-option'; elementRef: string; optionRef: string } | { action: 'set-checked'; elementRef: string; checked: boolean };
 export interface BatchCommand { action: 'batch'; connectionId: string; snapshotId: string; operationId: string; actions: BatchAction[] }
 export function batchArguments(raw: Record<string, unknown>): BatchCommand {
   validateToolArguments('write_elements', raw);
   return { action: 'batch', connectionId: raw.connectionId as string, snapshotId: raw.snapshotId as string, operationId: raw.operationId as string, actions: raw.actions as BatchAction[] };
 }
-export const isWriteTool = (tool: string) => tool === 'write_elements' || Object.hasOwn(WRITE_TOOLS, tool);
-export const WRITE_TOOLS = { click_element: 'click', fill_element: 'fill', select_option: 'select-option', set_checked: 'set-checked' } as const;
 export const validMcpId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9_-]{16,80}$/u.test(value);
 export function actionArguments(tool: string, raw: Record<string, unknown>): ActionCommand & { operationId: string; connectionId: string } {
-  const action = WRITE_TOOLS[tool as keyof typeof WRITE_TOOLS];
-  const fields = ['connectionId', 'snapshotId', 'elementRef', 'operationId', ...(action === 'fill' ? ['text'] : action === 'select-option' ? ['optionRef'] : action === 'set-checked' ? ['checked'] : [])];
-  const optional = action === 'fill' ? ['responseMode'] : [];
-  if (!action || fields.some(key => !Object.hasOwn(raw, key)) || Object.keys(raw).some(key => !fields.includes(key) && !optional.includes(key)) ||
-    Object.hasOwn(raw, 'responseMode') && !['full', 'scoped'].includes(raw.responseMode as string) ||
-    !['connectionId', 'snapshotId', 'elementRef', 'operationId'].every(key => validMcpId(raw[key])) ||
-    action === 'fill' && (typeof raw.text !== 'string' || raw.text.length > 10000) || action === 'select-option' && !validMcpId(raw.optionRef) ||
-    action === 'set-checked' && typeof raw.checked !== 'boolean') throw new Error('invalid-request');
+  if (!Object.hasOwn(SINGLE_WRITE_ACTIONS, tool)) throw new Error('invalid-request');
+  const action = SINGLE_WRITE_ACTIONS[tool as keyof typeof SINGLE_WRITE_ACTIONS];
+  validateToolArguments(tool, raw);
   return { action, connectionId: raw.connectionId as string, snapshotId: raw.snapshotId as string, elementRef: raw.elementRef as string, operationId: raw.operationId as string,
     ...(action === 'fill' ? { text: raw.text as string, responseMode: (raw.responseMode ?? 'scoped') as 'full' | 'scoped' } : action === 'select-option' ? { optionRef: raw.optionRef as string } : action === 'set-checked' ? { checked: raw.checked as boolean } : {}) };
 }

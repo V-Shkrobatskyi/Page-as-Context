@@ -53,11 +53,11 @@ export function assertDesktopQuality(tree: SemanticTree): void {
     for (const name of forbidden) assert.ok(!nodes.some(({ node }) => node.name === name), `${profile}: included ${name}`);
     for (const format of ['semantic-text', 'markdown'] as const) {
       const result = prepareExport(tree, profile, format, true);
-      const exported = result.serialized.content.replace(/\\([\\`*_{}\[\]()#+\-.!|>])/gu, '$1');
+      const exported = result.serialized.content.replace(/\\([\\`*_{}[\]()#+\-.!|>])/gu, '$1');
       for (const [index, secret] of ['synthetic-password-never-export', 'synthetic-api-key-never-share', 'abcdefghijklmnopqrstuvwxyz1234567890'].entries()) assert.ok(!exported.includes(secret), `${profile}/${format}: credential sentinel ${index} leaked`);
       assert.ok(result.redactionCount > 0);
       assert.ok(exported.includes('Save 🙂 ∑'));
-      const unredacted = prepareExport(tree, profile, format, false).serialized.content.replace(/\\([\\`*_{}\[\]()#+\-.!|>])/gu, '$1');
+      const unredacted = prepareExport(tree, profile, format, false).serialized.content.replace(/\\([\\`*_{}[\]()#+\-.!|>])/gu, '$1');
       assert.ok(!unredacted.includes('synthetic-password-never-export'));
       assert.ok(unredacted.includes('synthetic-api-key-never-share'));
     }

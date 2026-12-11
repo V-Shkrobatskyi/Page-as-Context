@@ -1,23 +1,16 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { readdir, readFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import type { SemanticTree } from '@/src/core';
 import { assertSemanticNode } from '@/tests/helpers/assert-semantic-node';
+import { fixtureDirectory, readSemanticFixture } from '@/tests/helpers/fixture-files';
 
-const testDirectory = dirname(fileURLToPath(import.meta.url));
-const fixtureDirectory = resolve(testDirectory, '..', 'fixtures');
 const inputDirectory = resolve(fixtureDirectory, 'compression-input');
 const detailedDirectory = resolve(fixtureDirectory, 'compression-expected', 'detailed');
 const compactDirectory = resolve(fixtureDirectory, 'compression-expected', 'compact');
-
-async function readTree(path: string): Promise<SemanticTree> {
-  return JSON.parse(await readFile(path, 'utf8')) as SemanticTree;
-}
 
 describe('compression fixture corpus', () => {
   it('pairs each input with detailed and compact targets', async () => {
@@ -35,9 +28,9 @@ describe('compression fixture corpus', () => {
   for (const scenario of ['noise-baseline', 'interactive-safety'] as const) {
     it(`keeps valid tree contracts in ${scenario}`, async () => {
       const [input, detailed, compact] = await Promise.all([
-        readTree(resolve(inputDirectory, `${scenario}.json`)),
-        readTree(resolve(detailedDirectory, `${scenario}.json`)),
-        readTree(resolve(compactDirectory, `${scenario}.json`)),
+        readSemanticFixture(resolve(inputDirectory, `${scenario}.json`)),
+        readSemanticFixture(resolve(detailedDirectory, `${scenario}.json`)),
+        readSemanticFixture(resolve(compactDirectory, `${scenario}.json`)),
       ]);
 
       expect(input.schemaVersion).toBe(1);

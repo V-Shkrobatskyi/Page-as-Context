@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Vitalii Shkrobatskyi
 // SPDX-License-Identifier: GPL-3.0-only
+import { POPUP_SETTINGS_KEY } from '../popup-settings';
 import { browser } from 'wxt/browser';
 import { version } from '../../package.json';
 import { captureDataControls, DATA_CONTROLS_KEY, CAPTURE_SOURCES_KEY, readPolicy } from '../policy/runtime';
@@ -99,7 +100,7 @@ export function installDiagnostics() {
           requiredRuleCount: (p.ManagedRedactionRules?.length ?? 0) + (p.RequiredBuiltinFilters?.length ?? 0),
           restrictions: { picker: p.ElementPickerAllowed === false, preview: p.PreviewAllowed === false, customize: p.FilterSettingsAllowed === false, clipboard: p.ClipboardExportAllowed === false, file: p.FileExportAllowed === false } };
         for (const [key, managed] of Object.entries({ includeTitle: p.IncludePageTitle === false && !data.includeTitle, includeFormValues: p.IncludeFormValues === false && !data.includeFormValues, pageUrl: p.PageUrlMode !== undefined && data.pageUrl === p.PageUrlMode, linkUrls: p.LinkUrlMode !== undefined && data.linkUrls === p.LinkUrlMode })) sources[key] = managed ? 'organization' : personal[key as keyof typeof personal] !== DEFAULT_DATA_CONTROLS[key as keyof typeof personal] ? 'personal' : 'default';
-        const stored = (await browser.storage.local.get('popup-settings'))?.['popup-settings'] as Record<string, unknown> | undefined;
+        const stored = (await browser.storage.local.get(POPUP_SETTINGS_KEY))?.[POPUP_SETTINGS_KEY] as Record<string, unknown> | undefined;
         const personalExport: Partial<ExportPreferences> = {};
         if (stored && typeof stored === 'object') {
           if (stored.format === 'semantic-text' || stored.format === 'markdown') personalExport.format = stored.format;

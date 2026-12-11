@@ -5,7 +5,7 @@ import type { ChromeAxNode } from './types';
 import { normalizeAxName, validAxName } from './ax-name';
 import { chromeDebuggerClient } from './capture';
 import type { ChromeDebuggerSession } from './capture';
-import { ACTION_ROLES, type ActionLease, type ActionSnapshot, type ActionCommand, type ActionOutcome } from '../actions/contract';
+import { ACTION_ROLES, actionLeaseDelay, hasCurrentActionTargets, type ActionLease, type ActionSnapshot } from '../actions/contract';
 import { domOperation } from '../actions/dom-operation';
 import { ACTION_SENSITIVE_PATTERN } from '../actions/sensitive';
 
@@ -23,12 +23,13 @@ export function createChromeActionSnapshot(tabId: number, lease: ActionLease): A
   const registry = new Map<string, Target>(); registries.set(lease.snapshotId, registry);
   let disposed = false;
   const dispose = () => { disposed = true; clearTimeout(timer); registry.clear(); targets.clear(); snapshot.scopeTree = undefined; registries.delete(lease.snapshotId); };
-  const timer = setTimeout(dispose, Math.max(1, Math.min(lease.expires - Date.now(), 480 * 60000)));
+  const timer = setTimeout(dispose, actionLeaseDelay(lease));
   const targets: ActionSnapshot['targets'] = new Map();
-  const run = async (command: ActionCommand, signal: AbortSignal, authorize: () => Promise<void>): Promise<ActionOutcome> => {
+  const run: ActionSnapshot['run'] = async (command, signal, authorize) => {
     const target = registry.get(command.elementRef), option = command.optionRef ? registry.get(command.optionRef) : undefined;
-    if (disposed || lease.expires <= Date.now() || command.snapshotId !== lease.snapshotId || !target || !targets.has(command.elementRef) ||
-      command.optionRef && (!option || !targets.has(command.optionRef))) return { status: 'rejected', error: 'stale-snapshot' };
+    if (disposed || !hasCurrentActionTargets(lease, targets, command) || !target || command.optionRef && !option) {
+      return { status: 'rejected', error: 'stale-snapshot' };
+    }
     const client = chromeDebuggerClient(); let attached = false, attachPending = false, sessionId: string | undefined, dispatched = false, finishedLease = false;
     let parentTag: string | undefined;
     const deadline = Date.now() + 6000;

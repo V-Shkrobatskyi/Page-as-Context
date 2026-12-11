@@ -6,7 +6,7 @@ export function decodeMaximum(content: string, markdown = false): SemanticNode {
   const start = content.indexOf('Encoding:');
   if (start < 0) throw new Error('Missing Maximum encoding legend');
   let lines = content.slice(start).split('\n').filter(Boolean);
-  if (markdown) lines = lines.map(line => line.replace(/^(\s*)- /u, '$1').replace(/\\([\\`*_{}\[\]()<>#+\-.!|])/gu, '$1'));
+  if (markdown) lines = lines.map(line => line.replace(/^(\s*)- /u, '$1').replace(/\\([\\`*_{}[\]()<>#+\-.!|])/gu, '$1'));
   const strings = new Map<string, string>(), roles = new Map<string, string>();
   const templates = new Map<string, string[]>(), body: string[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -68,7 +68,7 @@ export function decodeMaximum(content: string, markdown = false): SemanticNode {
     const node: SemanticNode = { role, children: [] };
     rest = rest.trimStart();
     if (rest.startsWith('"') || /^[A-Z](?:\s|$)/u.test(rest)) node.name = takeString();
-    while ((rest = rest.replace(/^[\s,\[\]]+/u, '')).length) {
+    while ((rest = rest.replace(/^[\s,[\]]+/u, '')).length) {
       const attribute = /^([A-Za-z]+)=/u.exec(rest);
       if (!attribute) throw new Error(`Invalid attribute: ${rest}`);
       const key = attribute[1]!; rest = rest.slice(attribute[0].length);
