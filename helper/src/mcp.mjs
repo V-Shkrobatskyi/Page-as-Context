@@ -3,11 +3,14 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { MCP_INSTRUCTIONS, toolCatalog, validateToolArguments, toolResult, WRITE_TOOL_ACTIONS } from './catalog.mjs';
+import { MCP_INSTRUCTIONS, toolCatalog, validateToolArguments, toolResult, isWriteTool } from './catalog.mjs';
+import { validateCredential } from './client.mjs';
 import { managedClient } from './managed-client.mjs';
 import { BROWSER_PROFILE_INSTRUCTIONS } from './package-client.mjs';
+import { isRecord } from './security.mjs';
 
 // Deliberately content-free. Production tools are gated on the two-browser spike.
+/** @type {import('./catalog.mjs').ToolDescriptor} */
 export const probeTool = {
   name: 'transport_probe',
   description: 'Check the explicitly configured Page as Context browser instance. Returns a synthetic nonce only; never reads a page.',
@@ -15,8 +18,27 @@ export const probeTool = {
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 };
 
+/**
+ * @typedef {object} McpOptions
+ * @property {import('./package-client.mjs').ProfileClient} [bridge]
+ * @property {ReturnType<typeof import('./browser-setup.mjs').browserSetup>} [setup]
+ * @property {string} [setupInstructions]
+ * @property {string} [version]
+ */
+/**
+ * @param {import('./security.mjs').NativeConfiguration | undefined} config
+ * @param {unknown} credential
+ * @param {import('node:stream').Readable} [input]
+ * @param {import('node:stream').Writable} [output]
+ * @param {boolean} [spike]
+ * @param {McpOptions} [options]
+ */
 export async function serveMcp(config, credential, input = process.stdin, output = process.stdout, spike = false, options = {}) {
-  const bridge = options.bridge ?? managedClient(config, credential);
+  let bridge = options.bridge;
+  if (!bridge) {
+    if (!config) throw new Error('invalid-config');
+    bridge = managedClient(config, credential);
+  }
   const server = new Server({ name: spike ? 'page-as-context-transport-spike' : 'page-as-context', title: 'Page as Context', version: options.version ?? '0.2.0' }, { capabilities: { tools: { listChanged: true } },
     instructions: spike ? 'Development transport probe only. No page capture or interaction capabilities are available.' :
       MCP_INSTRUCTIONS +
@@ -36,7 +58,7 @@ export async function serveMcp(config, credential, input = process.stdin, output
       if (options.setup?.tools.some(tool => tool.name === request.params.name)) {
         try {
           const value = await options.setup.call(request.params.name, args ?? {});
-          return { ...(value.error ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify(value) }] };
+          return { ...('error' in value && value.error ? { isError: true } : {}), content: [{ type: 'text', text: JSON.stringify(value) }] };
         } catch { throw new McpError(ErrorCode.InvalidParams, 'Invalid setup arguments.'); }
       }
       let values;
@@ -47,7 +69,7 @@ export async function serveMcp(config, credential, input = process.stdin, output
         if (!value) throw new Error('not-connected');
         return toolResult(value);
       } catch {
-        const value = Object.hasOwn(WRITE_TOOL_ACTIONS, request.params.name)
+        const value = isWriteTool(request.params.name)
           ? { operationId: values.operationId, status: 'outcome-unknown', error: 'outcome-unknown' }
           : { error: 'not-connected', instructions: 'Connection unavailable. Check browser setup and sharing in the extension popup.' };
         return toolResult(value);
@@ -56,8 +78,9 @@ export async function serveMcp(config, credential, input = process.stdin, output
     if (request.params.name !== probeTool.name || !args || Object.keys(args).length !== 1 || typeof args.nonce !== 'string' ||
       !/^[a-zA-Z0-9_-]{16,80}$/u.test(args.nonce)) throw new McpError(ErrorCode.InvalidParams, 'Invalid transport probe request.');
     try {
+      validateCredential(credential);
       const value = await bridge.request({ tool: probeTool.name, arguments: args });
-      if (value?.ok !== true || value.nonce !== args.nonce || value.instanceId !== credential.instanceId || value.browser !== credential.browser ||
+      if (!isRecord(value) || value.ok !== true || value.nonce !== args.nonce || value.instanceId !== credential.instanceId || value.browser !== credential.browser ||
         Object.keys(value).sort().join(',') !== 'browser,instanceId,nonce,ok') throw new Error('permission-denied');
       return { content: [{ type: 'text', text: JSON.stringify(value) }] };
     } catch {

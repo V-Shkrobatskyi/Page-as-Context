@@ -3,10 +3,23 @@
 import { bridgeClient, validateCredential } from './client.mjs';
 import { ensureBroker } from './startup.mjs';
 
-/** Lazy startup lets MCP initialize before the browser is ready. Never replay a request. */
+/** @typedef {Awaited<ReturnType<typeof bridgeClient>>} BridgeClient */
+
+/**
+ * Lazy startup lets MCP initialize before the browser is ready. Never replay a request.
+ * @param {import('./security.mjs').NativeConfiguration} config
+ * @param {unknown} credential
+ */
 export function managedClient(config, credential) {
   validateCredential(credential);
-  let current, connecting, unwatch, closed = false;
+  /** @type {BridgeClient | undefined} */
+  let current;
+  /** @type {Promise<BridgeClient> | undefined} */
+  let connecting;
+  /** @type {(() => void) | undefined} */
+  let unwatch;
+  let closed = false;
+  /** @type {Set<() => void>} */
   const listeners = new Set();
   const connect = () => {
     if (closed) return Promise.reject(new Error('not-connected'));
@@ -24,7 +37,9 @@ export function managedClient(config, credential) {
     return connecting;
   };
   return {
+    /** @param {() => void} listener */
     onToolsChanged(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    /** @param {import('./client.mjs').BridgeRequest} request */
     async request(request) {
       const bridge = await connect();
       try { return await bridge.request(request); }

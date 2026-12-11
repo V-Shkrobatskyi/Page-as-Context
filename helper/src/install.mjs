@@ -7,9 +7,13 @@ import { homedir } from 'node:os';
 import { HOST_NAME, PROTOCOL, secret, privateDirectory, createPrivateJson, configuration, validCaller } from './security.mjs';
 
 const legacyModules = ['security.mjs', 'framing.mjs', 'broker.mjs', 'native.mjs'];
-const nativeModules = [...legacyModules, 'startup.mjs', 'broker-worker.mjs', 'native-entry.mjs'];
-const runtimeFiles = [...nativeModules, 'node', 'LICENSE'];
+export const PREVIOUS_NATIVE_MODULES = [...legacyModules, 'startup.mjs', 'broker-worker.mjs', 'native-entry.mjs'];
+export const NATIVE_MODULES = [...PREVIOUS_NATIVE_MODULES, 'catalog.mjs'];
+export const NATIVE_RUNTIME_FILES = [...NATIVE_MODULES, 'node', 'LICENSE'];
+/** @param {string} value */
 const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+/** @param {unknown} error */
+const missingFile = error => error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
 export function manifestDirectories(platform = process.platform, home = homedir()) {
   if (platform === 'darwin') return { chrome: join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'), firefox: join(home, 'Library/Application Support/Mozilla/NativeMessagingHosts') };
@@ -17,6 +21,15 @@ export function manifestDirectories(platform = process.platform, home = homedir(
   throw new Error('windows-not-validated');
 }
 
+/**
+ * @param {object} options
+ * @param {string} options.directory
+ * @param {string} [options.chromeId]
+ * @param {string} [options.firefoxId]
+ * @param {string} [options.chromeUserData]
+ * @param {string} [options.manifestHome]
+ * @param {NodeJS.Platform} [options.platform]
+ */
 export async function install({ directory, chromeId, firefoxId, chromeUserData, manifestHome, platform = process.platform }) {
   if (platform === 'win32') throw new Error('windows-not-validated');
   const callers = [];
@@ -36,13 +49,13 @@ export async function install({ directory, chromeId, firefoxId, chromeUserData, 
   // Fail on pre-existing configuration or manifests; never overwrite another installation.
   const destinations = Object.entries(directories).filter(([browser]) => browser === 'chrome' ? chromeId : firefoxId).map(([browser, path]) => ({ browser, path: join(path, `${HOST_NAME}.json`) }));
   for (const path of [configPath, join(directory, 'installation.json'), launcher, runtimeDirectory, ...destinations.map(item => item.path)]) {
-    try { await lstat(path); throw new Error('installation-already-exists'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    try { await lstat(path); throw new Error('installation-already-exists'); } catch (error) { if (!missingFile(error)) throw error; }
   }
   const created = [];
   try {
     await createPrivateJson(configPath, config); created.push(configPath);
     await mkdir(runtimeDirectory, { mode: 0o700 });
-    for (const name of nativeModules) {
+    for (const name of NATIVE_MODULES) {
       const path = join(runtimeDirectory, name);
       const file = await open(path, 'wx', 0o600); created.push(path);
       try { await file.writeFile(await readFile(new URL(name, import.meta.url))); } finally { await file.close(); }
@@ -52,7 +65,7 @@ export async function install({ directory, chromeId, firefoxId, chromeUserData, 
     await chmod(node, 0o700);
     let license;
     for (const path of [join(dirname(process.execPath), 'LICENSE'), join(dirname(process.execPath), '../LICENSE')]) {
-      try { license = await readFile(path); break; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      try { license = await readFile(path); break; } catch (error) { if (!missingFile(error)) throw error; }
     }
     if (!license) throw new Error('runtime-license-required');
     const licenseFile = await open(join(runtimeDirectory, 'LICENSE'), 'wx', 0o600); created.push(join(runtimeDirectory, 'LICENSE'));
@@ -67,7 +80,7 @@ export async function install({ directory, chromeId, firefoxId, chromeUserData, 
         ...(browser === 'chrome' ? { allowed_origins: callers.filter(item => item.startsWith('chrome-extension:')) } : { allowed_extensions: callers.filter(item => !item.startsWith('chrome-extension:')) }) };
       await createPrivateJson(path, manifest); created.push(path);
     }
-    await createPrivateJson(join(directory, 'installation.json'), { paths: destinations.map(item => item.path), launcher, runtimeFiles });
+    await createPrivateJson(join(directory, 'installation.json'), { paths: destinations.map(item => item.path), launcher, runtimeFiles: NATIVE_RUNTIME_FILES });
     return { directory, manifests: destinations.map(item => item.path) };
   } catch (error) {
     for (const path of created.reverse()) await unlink(path).catch(() => {});
@@ -76,6 +89,7 @@ export async function install({ directory, chromeId, firefoxId, chromeUserData, 
   }
 }
 
+/** @param {string} directory */
 export async function uninstall(directory) {
   const config = await configuration(directory);
   const { privateJson } = await import('./security.mjs');
@@ -83,7 +97,7 @@ export async function uninstall(directory) {
   const launcher = join(config.directory, 'native-host.mjs');
   if (record.launcher !== launcher || !Array.isArray(record.paths) || record.paths.length > 2) throw new Error('invalid-installation');
   const files = record.runtimeFiles ?? legacyModules;
-  if (!Array.isArray(files) || files.length !== new Set(files).size || files.some(name => !runtimeFiles.includes(name))) throw new Error('invalid-installation');
+  if (!Array.isArray(files) || files.length !== new Set(files).size || files.some(name => !NATIVE_RUNTIME_FILES.includes(name))) throw new Error('invalid-installation');
   await privateDirectory(join(config.directory, 'runtime'));
   for (const path of record.paths) {
     // Delete only a manifest pointing to this installation; preserve unrelated files.

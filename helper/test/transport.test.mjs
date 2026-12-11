@@ -6,13 +6,14 @@ import { PassThrough } from 'node:stream';
 import { mkdtemp, chmod, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { encode, readFrames, resultChunks, createAssembly, MAX_FRAME, writeFrame } from '../src/framing.mjs';
 import { startBroker, connectSocket } from '../src/broker.mjs';
 import { bridgeClient } from '../src/client.mjs';
 import { nativeHost } from '../src/native.mjs';
-import { secret, PROTOCOL, privateJson, createPrivateJson } from '../src/security.mjs';
+import { secret, PROTOCOL, privateJson, createPrivateJson, isRecord } from '../src/security.mjs';
 import { install, uninstall } from '../src/install.mjs';
 import { brokerReady } from '../src/startup.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -27,6 +28,11 @@ const caller = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/';
 const instanceId = 'synthetic_instance_001';
 const credentialId = 'synthetic_credential_001';
 const credentialSecret = secret();
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {Parameters<typeof startBroker>[1]} [options]
+ * @param {string[]} [callers]
+ */
 async function fixture(t, options, callers = [caller]) {
   const directory = await mkdtemp(join(tmpdir(), 'pac-mcp-')); await chmod(directory, 0o700);
   const config = { protocol: PROTOCOL, directory, socket: join(directory, 'broker.sock'), installationId: secret(), hostSecret: secret(), callers };
@@ -35,31 +41,49 @@ async function fixture(t, options, callers = [caller]) {
   t.after(async () => { await broker.close(); await rm(directory, { recursive: true, force: true }); });
   return config;
 }
+/** @typedef {{ id: string, credentialId: unknown, credentialSecret: unknown, request: { tool: unknown, arguments: Record<string, unknown> } }} NativeRequest */
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {import('../src/security.mjs').NativeConfiguration} config
+ * @param {string} [instance]
+ * @param {{ browser?: string, nativeCaller?: string, answer?: false | ((request: NativeRequest, socket: import('node:net').Socket) => void) }} [options]
+ */
 async function endpoint(t, config, instance = instanceId, { browser = 'chrome', nativeCaller = caller, answer } = {}) {
   const socket = await connectSocket(config.socket);
-  let resolveReady;
-  const ready = new Promise(resolve => { resolveReady = resolve; });
+  const { promise: ready, resolve, reject } = Promise.withResolvers();
   const stop = readFrames(socket, message => {
-    if (message.type === 'ready') return resolveReady();
+    assert.ok(isRecord(message));
+    if (message.type === 'ready') return resolve(undefined);
     if (message.type !== 'request') return;
     if (answer === false) return;
-    if (typeof answer === 'function') return answer(message, socket);
-    const allowed = message.credentialId === credentialId && message.credentialSecret === credentialSecret;
-    let result = { ok: false };
-    if (allowed) {
-      const { arguments: args } = message.request;
-      result = { ok: true, nonce: args.nonce, instanceId: instance, browser };
-    }
-    for (const chunk of resultChunks(message.id, result)) writeFrame(socket, chunk);
-  }, () => socket.destroy());
+    const { id, credentialId: clientId, credentialSecret: clientSecret, request } = message;
+    assert.ok(typeof id === 'string' && isRecord(request) && isRecord(request.arguments));
+    if (answer) return answer({ id, credentialId: clientId, credentialSecret: clientSecret,
+      request: { ...request, tool: request.tool, arguments: request.arguments } }, socket);
+    const allowed = clientId === credentialId && clientSecret === credentialSecret;
+    const result = allowed ? { ok: true, nonce: request.arguments.nonce, instanceId: instance, browser } : { ok: false };
+    for (const chunk of resultChunks(id, result)) writeFrame(socket, chunk);
+  }, error => { reject(error); socket.destroy(); });
   t.after(() => { stop(); socket.destroy(); });
   writeFrame(socket, { type: 'hello', protocol: PROTOCOL, role: 'native', instanceId: instance, browser, caller: nativeCaller, secret: config.hostSecret });
   await ready; return socket;
 }
 const credential = (instance = instanceId) => ({ protocol: PROTOCOL, instanceId: instance, browser: 'chrome', credentialId, secret: credentialSecret });
 
+/** @param {unknown} result */
+function jsonToolResult(result) {
+  assert.ok(isRecord(result) && Array.isArray(result.content) && result.content.length === 1);
+  const item = /** @type {unknown} */ (result.content[0]);
+  assert.ok(isRecord(item) && item.type === 'text' && typeof item.text === 'string');
+  const json = /** @type {unknown} */ (JSON.parse(item.text));
+  assert.ok(isRecord(json));
+  return json;
+}
+
 test('framing handles fragmented UTF-8 and coalesced messages', () => {
-  const stream = new PassThrough(); const values = [];
+  const stream = new PassThrough();
+  /** @type {unknown[]} */
+  const values = [];
   const stop = readFrames(stream, value => values.push(value), () => assert.fail('frame error'));
   const payload = Buffer.concat([encode({ text: 'Hello 🌍' }), encode({ ok: true })]);
   for (const byte of payload) stream.write(Buffer.from([byte]));
@@ -79,16 +103,34 @@ test('chunk assembly preserves multi-byte values and rejects ordering and size a
   assert.deepEqual(result, value);
   assert.throws(() => createAssembly()(chunks[1]), /invalid-chunk/u);
   assert.throws(() => createAssembly()({ index: 0, total: 10000, data: '' }), /invalid-chunk/u);
+  assert.throws(() => createAssembly()(null), /invalid-chunk/u);
   assert.throws(() => resultChunks('a', { text: 'x'.repeat(4 * 1024 * 1024) }), /response-limit/u);
 });
 test('broker round trip isolates instance routes, rejects credentials at the browser endpoint', async t => {
   const config = await fixture(t); await endpoint(t, config);
   const client = await bridgeClient(config, credential()); t.after(() => client.close());
-  assert.equal((await client.request({ arguments: { nonce: 'synthetic_nonce_001' } })).nonce, 'synthetic_nonce_001');
+  const result = await client.request({ arguments: { nonce: 'synthetic_nonce_001' } });
+  assert.ok(isRecord(result));
+  assert.equal(result.nonce, 'synthetic_nonce_001');
   const other = await bridgeClient(config, credential('synthetic_instance_002')); t.after(() => other.close());
   await assert.rejects(other.request({ arguments: { nonce: 'synthetic_nonce_002' } }), /not-connected/u);
   const invalid = await bridgeClient(config, { ...credential(), secret: secret() }); t.after(() => invalid.close());
   assert.deepEqual(await invalid.request({ arguments: { nonce: 'synthetic_nonce_003' } }), { ok: false });
+});
+test('broker closes a client connection that sends an array as the request', { timeout: 5000 }, async t => {
+  const config = await fixture(t);
+  const socket = await connectSocket(config.socket);
+  t.after(() => socket.destroy());
+  const { promise: ready, resolve: registered, reject } = Promise.withResolvers();
+  const stop = readFrames(socket, frame => {
+    if (frame.type === 'ready') registered(undefined);
+  }, reject);
+  t.after(stop);
+  const closed = new Promise(resolve => socket.once('close', resolve));
+  writeFrame(socket, { type: 'hello', role: 'client', ...credential() });
+  await ready;
+  writeFrame(socket, { type: 'request', id: randomUUID(), request: [] });
+  await closed;
 });
 for (const browser of ['chrome', 'firefox']) test(`plugin helper adds a second ${browser} profile through the native broker`, async t => {
   const extensionId = browser === 'chrome' ? 'a'.repeat(32) : 'page-as-context@example.test';
@@ -112,13 +154,19 @@ for (const browser of ['chrome', 'firefox']) test(`plugin helper adds a second $
   });
   const bridge = packageClient(browser, config.directory, profileDirectory);
   const setup = browserSetup({ browser, directory: config.directory, profileDirectory, clientName: 'Synthetic client',
+    licensePath: fileURLToPath(new URL('../LICENSE', import.meta.url)),
     onActivated: () => bridge.refresh(), dependencies: { inspectNative: async () => ({ config }) } });
   try {
+    /**
+     * @param {string} tool
+     * @param {Record<string, unknown>} args
+     */
     const call = (tool, args) => setup.tools.some(item => item.name === tool) ? setup.call(tool, args) : bridge.request({ tool, arguments: args });
     await checkMultiProfile({ call, config, browser, extensionId, profiles, connectSocket, readFrames, writeFrame, resultChunks, protocol: PROTOCOL });
-    const { tabs, unavailableProfiles } = await bridge.request({ tool: 'list_shared_tabs' });
-    assert.deepEqual(tabs.map(tab => tab.instanceId), [original.instanceId]);
-    assert.equal(unavailableProfiles.length, 1);
+    const result = await bridge.request({ tool: 'list_shared_tabs' });
+    assert.ok(isRecord(result) && Array.isArray(result.tabs) && Array.isArray(result.unavailableProfiles));
+    assert.deepEqual(result.tabs.map(tab => tab.instanceId), [original.instanceId]);
+    assert.equal(result.unavailableProfiles.length, 1);
   } finally { await setup.close(); bridge.close(); }
 });
 test('disconnect drops pending requests and timeout cancels a stalled endpoint', async t => {
@@ -133,7 +181,8 @@ test('tool-list changes are routed only to the selected instance and credential'
   const client = await bridgeClient(config, credential()); t.after(() => client.close());
   const other = await bridgeClient(config, { ...credential(), credentialId: 'other_credential_002' }); t.after(() => other.close());
   let changes = 0; other.onToolsChanged(() => { changes++; });
-  let received; const event = new Promise(resolve => { received = resolve; }); client.onToolsChanged(received);
+  const { promise: event, resolve: received } = Promise.withResolvers();
+  client.onToolsChanged(() => received(undefined));
   writeFrame(native, { type: 'tools-changed', credentialId });
   await event; assert.equal(changes, 0);
 });
@@ -145,14 +194,16 @@ test('unknown native caller and duplicate instance never replace a live endpoint
   writeFrame(socket, { type: 'hello', protocol: PROTOCOL, role: 'native', instanceId, browser: 'chrome', caller, secret: secret() });
   socket.resume(); await closed;
   const client = await bridgeClient(config, credential()); t.after(() => client.close());
-  assert.equal((await client.request({ arguments: { nonce: 'synthetic_nonce_004' } })).ok, true);
+  const result = await client.request({ arguments: { nonce: 'synthetic_nonce_004' } });
+  assert.ok(isRecord(result));
+  assert.equal(result.ok, true);
   await assert.rejects(startBroker(config), { code: 'EADDRINUSE' });
 });
 test('native host translates browser framing through IPC without page content', async t => {
   const config = await fixture(t); const input = new PassThrough(), output = new PassThrough();
-  let readyResolve; const ready = new Promise(resolve => { readyResolve = resolve; });
+  const { promise: ready, resolve: readyResolve } = Promise.withResolvers();
   const stopOutput = readFrames(output, message => {
-    if (message.type === 'ready') return readyResolve();
+    if (message.type === 'ready') return readyResolve(undefined);
     if (message.type === 'request') for (const chunk of resultChunks(message.id, { ok: true })) input.write(encode(chunk));
   }, () => assert.fail('native framing failed'));
   const stop = await nativeHost(config, caller, input, output); t.after(() => { stop(); stopOutput(); });
@@ -166,15 +217,17 @@ test('SDK client launches actual stdio helper, negotiates supported protocol and
   const transport = new StdioClientTransport({ command: process.execPath, args: [new URL('../src/cli.mjs', import.meta.url).pathname, 'spike-stdio', '--directory', config.directory, '--credential', path], stderr: 'pipe' });
   const client = new Client({ name: 'synthetic-sdk-client', version: '1' }); t.after(() => client.close());
   await client.connect(transport);
-  assert.equal(client.getServerVersion().name, 'page-as-context-transport-spike');
+  assert.equal(client.getServerVersion()?.name, 'page-as-context-transport-spike');
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['transport_probe']);
   const result = await client.callTool({ name: 'transport_probe', arguments: { nonce: 'synthetic_nonce_005' } });
-  assert.equal(JSON.parse(result.content[0].text).nonce, 'synthetic_nonce_005');
+  assert.equal(jsonToolResult(result).nonce, 'synthetic_nonce_005');
   await assert.rejects(client.callTool({ name: 'transport_probe', arguments: { nonce: 'synthetic_nonce_005', tabId: 1 } }));
 });
 test('production catalog stays stable through tab grants while writes use current authorization', async t => {
   const config = await fixture(t);
-  let allowedTools = [], writeAllowed = false;
+  /** @type {string[]} */
+  let allowedTools = [];
+  let writeAllowed = false;
   await endpoint(t, config, instanceId, { answer: (message, socket) => {
     const { tool, arguments: args } = message.request;
     const result = tool === 'list-tools' ? { tools: allowedTools }
@@ -189,15 +242,15 @@ test('production catalog stays stable through tab grants while writes use curren
   const write = () => client.callTool({ name: 'click_element', arguments: { connectionId: randomUUID(), snapshotId: randomUUID(), elementRef: randomUUID(), operationId: randomUUID() } });
   const result = await write();
   assert.equal(result.isError, true);
-  assert.deepEqual(JSON.parse(result.content[0].text), { error: 'read-only' });
+  assert.deepEqual(jsonToolResult(result), { error: 'read-only' });
   allowedTools = ['get_connection_status', 'read_page_context'];
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), discovered);
   allowedTools = discovered; writeAllowed = true;
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), discovered);
-  assert.equal(JSON.parse((await write()).content[0].text).status, 'applied');
+  assert.equal(jsonToolResult(await write()).status, 'applied');
   allowedTools = []; writeAllowed = false;
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), discovered);
-  assert.deepEqual(JSON.parse((await write()).content[0].text), { error: 'read-only' });
+  assert.deepEqual(jsonToolResult(await write()), { error: 'read-only' });
 });
 test('production discovery includes writes with no browser endpoint and calls remain unavailable', async t => {
   const config = await fixture(t);
@@ -207,7 +260,7 @@ test('production discovery includes writes with no browser endpoint and calls re
   assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), toolCatalog().map(tool => tool.name));
   const result = await client.callTool({ name: 'read_page_context', arguments: { connectionId: randomUUID() } });
   assert.equal(result.isError, true);
-  assert.equal(JSON.parse(result.content[0].text).error, 'not-connected');
+  assert.equal(jsonToolResult(result).error, 'not-connected');
 });
 for (const name of ['click_element', 'write_elements']) test(`SDK ${name} reports unknown outcome when the native endpoint loses its reply`, async t => {
   const config = await fixture(t);
@@ -221,21 +274,23 @@ for (const name of ['click_element', 'write_elements']) test(`SDK ${name} report
   const result = await client.callTool({ name, arguments: { connectionId: randomUUID(), snapshotId: randomUUID(), operationId,
     ...(name === 'write_elements' ? { actions: [{ action: 'fill', elementRef: randomUUID(), text: 'Synthetic' }] } : { elementRef: randomUUID() }) } });
   assert.equal(result.isError, true);
-  assert.deepEqual(JSON.parse(result.content[0].text), { operationId, status: 'outcome-unknown', error: 'outcome-unknown' });
+  assert.deepEqual(jsonToolResult(result), { operationId, status: 'outcome-unknown', error: 'outcome-unknown' });
   assert.equal(received, 1);
 });
 test('installer uses exact caller IDs and private files; uninstall preserves unrelated data', async t => {
   const root = await mkdtemp(join(tmpdir(), 'pac-install-')); t.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, 'private');
   const result = await install({ directory, chromeId: 'a'.repeat(32), firefoxId: 'spike@example.test', manifestHome: root, platform: 'darwin' });
-  const manifests = await Promise.all(result.manifests.map(path => privateJson(path)));
+  const [chromePath, firefoxPath] = result.manifests;
+  assert.ok(chromePath && firefoxPath);
+  const manifests = await Promise.all([privateJson(chromePath), privateJson(firefoxPath)]);
   assert.deepEqual(manifests[0].allowed_origins, [caller]);
   assert.deepEqual(manifests[1].allowed_extensions, ['spike@example.test']);
   await createPrivateJson(join(directory, 'keep.json'), { retained: true });
   await assert.rejects(install({ directory, chromeId: 'a'.repeat(32), manifestHome: root, platform: 'darwin' }), /installation-already-exists/u);
   await uninstall(directory);
   assert.deepEqual(await privateJson(join(directory, 'keep.json')), { retained: true });
-  await assert.rejects(readFile(result.manifests[0]), { code: 'ENOENT' });
+  await assert.rejects(readFile(chromePath), { code: 'ENOENT' });
   await chmod(join(directory, 'keep.json'), 0o644);
   await assert.rejects(privateJson(join(directory, 'keep.json')), /unsafe-file/u);
 });
@@ -257,13 +312,14 @@ test('installed executable starts the broker automatically with spaces and quote
   child.stdin.write(encode({ type: 'register', protocol: PROTOCOL, instanceId, browser: 'chrome' }));
   assert.deepEqual(await ready, { type: 'ready', protocol: PROTOCOL });
   const info = await brokerReady(config);
-  t.after(() => { try { process.kill(info.pid, 'SIGTERM'); } catch {} });
+  t.after(() => { try { process.kill(info.pid, 'SIGTERM'); } catch { /* The broker may already be stopped. */ } });
   assert.ok((await readFile(join(directory, 'native-host.mjs'), 'utf8')).startsWith('#!/bin/sh\nexec '));
   assert.deepEqual(await readFile(join(directory, 'runtime/node')), await readFile(process.execPath));
 });
 
 test('shared-tab discovery uses the authenticated bridge and validates selectors without granting access', async t => {
   const config = await fixture(t);
+  /** @type {NativeRequest['request'][]} */
   const received = [];
   await endpoint(t, config, instanceId, { answer(message, socket) {
     received.push(message.request);
@@ -276,7 +332,9 @@ test('shared-tab discovery uses the authenticated bridge and validates selectors
   const names = (await client.listTools()).tools.map(tool => tool.name);
   assert.ok(names.includes('list_shared_tabs')); assert.ok(names.includes('resolve_shared_tab'));
   const result = await client.callTool({ name: 'resolve_shared_tab', arguments: { selector: 'last-focused' } });
-  assert.equal(JSON.parse(result.content[0].text).tabs[0].connectionId, 'synthetic_connection_001');
+  const { tabs } = jsonToolResult(result);
+  assert.ok(Array.isArray(tabs) && isRecord(tabs[0]));
+  assert.equal(tabs[0].connectionId, 'synthetic_connection_001');
   const count = received.length;
   await assert.rejects(client.callTool({ name: 'list_shared_tabs', arguments: { tabId: 7 } }));
   await assert.rejects(client.callTool({ name: 'resolve_shared_tab', arguments: { selector: 'only', tabRef: randomUUID() } }));

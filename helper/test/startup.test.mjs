@@ -7,62 +7,64 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { ensureBroker, brokerReady } from '../src/startup.mjs';
 import { connectSocket } from '../src/broker.mjs';
 import { bridgeClient } from '../src/client.mjs';
 import { managedClient } from '../src/managed-client.mjs';
-import { PROTOCOL, secret, createPrivateJson } from '../src/security.mjs';
+import { PROTOCOL, secret, createPrivateJson, isFileError, isRecord } from '../src/security.mjs';
 import { readFrames, writeFrame } from '../src/framing.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
+const run = promisify(execFile);
 const credential = () => ({ protocol: PROTOCOL, browser: 'chrome', instanceId: 'synthetic_instance_001', credentialId: 'synthetic_credential_001', secret: secret() });
+/**
+ * @param {() => boolean | Promise<boolean>} check
+ * @param {number} [timeout]
+ */
 async function until(check, timeout = 2500) {
   const end = Date.now() + timeout;
   while (Date.now() < end) { if (await check()) return; await delay(20); }
   assert.fail('Condition did not become true before the deadline.');
 }
-async function absent(path) { try { await lstat(path); return false; } catch (error) { if (error.code === 'ENOENT') return true; throw error; } }
+/** @param {string} path */
+async function absent(path) { try { await lstat(path); return false; } catch (error) { if (isFileError(error, 'ENOENT')) return true; throw error; } }
+/** @param {import('node:test').TestContext} t */
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'pac-auto-')); await chmod(directory, 0o700);
   const config = { directory, socket: join(directory, 'broker.sock'), protocol: PROTOCOL, installationId: secret(), hostSecret: secret(),
     callers: ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/'] };
   await createPrivateJson(join(directory, 'config.json'), config);
   t.after(async () => {
-    try { const { pid } = await brokerReady(config); process.kill(pid, 'SIGTERM'); await until(() => absent(config.socket)); } catch {}
+    try { const { pid } = await brokerReady(config); process.kill(pid, 'SIGTERM'); await until(() => absent(config.socket)); } catch { /* The broker may already be stopped. */ }
     await rm(directory, { recursive: true, force: true });
   });
   return config;
 }
+/** @param {import('../src/security.mjs').NativeConfiguration} config */
 async function native(config) {
   const socket = await connectSocket(config.socket);
-  const ready = new Promise(resolve => {
-    readFrames(socket, value => { if (value.type === 'ready') resolve(); }, () => socket.destroy());
-  });
+  const { promise: ready, resolve, reject } = Promise.withResolvers();
+  readFrames(socket, value => { if (isRecord(value) && value.type === 'ready') resolve(undefined); },
+    error => { reject(error); socket.destroy(); });
   writeFrame(socket, { type: 'hello', protocol: PROTOCOL, role: 'native', instanceId: 'synthetic_instance_001', browser: 'chrome',
     caller: config.callers[0], secret: config.hostSecret });
   await ready; return socket;
 }
-function run(args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', data => { stdout += data; }); child.stderr.on('data', data => { stderr += data; });
-    child.on('error', reject); child.on('exit', code => resolve({ code, stdout, stderr }));
-  });
-}
-
 test('concurrent processes start one authenticated broker without stdout logging', async t => {
   const config = await fixture(t);
-  const results = await Promise.all(Array.from({ length: 6 }, () => run(['ensure-broker', '--directory', config.directory])));
-  for (const result of results) { assert.equal(result.code, 0, result.stderr); assert.equal(result.stdout, ''); }
+  const results = await Promise.all(Array.from({ length: 6 }, () => run(process.execPath, [cli, 'ensure-broker', '--directory', config.directory])));
+  for (const { stdout } of results) assert.equal(stdout, '');
   const statuses = await Promise.all(Array.from({ length: 8 }, () => ensureBroker(config)));
   assert.equal(new Set(statuses.map(value => value.pid)).size, 1);
-  assert.notEqual(statuses[0].pid, process.pid);
+  const [first] = statuses;
+  assert.ok(first);
+  assert.notEqual(first.pid, process.pid);
 });
 
 test('idle native connections and readiness probes do not keep the managed broker alive', async t => {

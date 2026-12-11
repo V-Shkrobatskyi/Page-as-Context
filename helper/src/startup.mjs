@@ -7,19 +7,29 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectSocket } from './broker.mjs';
 import { readFrames, writeFrame } from './framing.mjs';
-import { PROTOCOL, secret, equal, BROKER_VERSION, readinessProof } from './security.mjs';
+import { PROTOCOL, secret, equal, BROKER_VERSION, readinessProof, isFileError, isRecord } from './security.mjs';
 
+/** @typedef {import('./security.mjs').NativeConfiguration} NativeConfiguration */
+/** @typedef {{ pid: number, brokerVersion: number }} BrokerInfo */
+/** @typedef {{ timeout?: number, idleTimeout?: number, executable?: string, worker?: string }} StartupOptions */
+/** @type {Map<string, Promise<BrokerInfo>>} */
 const starting = new Map();
 
+/** @param {Pick<NativeConfiguration, 'socket'>} config */
 async function socketPresent(config) {
   try {
     const stat = await lstat(config.socket);
     if (!stat.isSocket() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('unsafe-socket');
     return true;
-  } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  } catch (error) { if (isFileError(error, 'ENOENT')) return false; throw error; }
 }
 
-/** Authenticated readiness, without sending the installation secret to an unknown socket. */
+/**
+ * Authenticated readiness, without sending the installation secret to an unknown socket.
+ * @param {NativeConfiguration} config
+ * @param {number} [timeout]
+ * @returns {Promise<BrokerInfo>}
+ */
 export async function brokerReady(config, timeout = 500) {
   if (!await socketPresent(config)) throw new Error('broker-unavailable');
   const socket = await connectSocket(config.socket, timeout);
@@ -27,15 +37,16 @@ export async function brokerReady(config, timeout = 500) {
     return await new Promise((resolve, reject) => {
       const nonce = secret();
       const timer = setTimeout(() => finish(new Error('broker-unavailable')), timeout);
-      const finish = (error, value) => { clearTimeout(timer); stop(); socket.off('close', closed); error ? reject(error) : resolve(value); };
+      /** @param {Error | BrokerInfo} outcome */
+      const finish = outcome => { clearTimeout(timer); stop(); socket.off('close', closed); outcome instanceof Error ? reject(outcome) : resolve(outcome); };
       const closed = () => finish(new Error('broker-unavailable'));
       const stop = readFrames(socket, value => {
-        const expected = readinessProof(config, `broker:${nonce}:${config.installationId}:${BROKER_VERSION}:${value?.pid}`);
-        if (value?.type !== 'ready' || value.protocol !== PROTOCOL || value.installationId !== config.installationId ||
-          value.brokerVersion !== BROKER_VERSION || value.nonce !== nonce || !Number.isSafeInteger(value.pid) || value.pid < 1 || !equal(value.proof, expected)) {
+        if (!isRecord(value) || value.type !== 'ready' || value.protocol !== PROTOCOL || value.installationId !== config.installationId ||
+          value.brokerVersion !== BROKER_VERSION || value.nonce !== nonce || typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid < 1 ||
+          !equal(value.proof, readinessProof(config, `broker:${nonce}:${config.installationId}:${BROKER_VERSION}:${value.pid}`))) {
           finish(new Error('broker-incompatible')); return;
         }
-        finish(undefined, { pid: value.pid, brokerVersion: value.brokerVersion });
+        finish({ pid: value.pid, brokerVersion: value.brokerVersion });
       }, () => finish(new Error('broker-incompatible')));
       socket.once('close', closed);
       writeFrame(socket, { type: 'hello', role: 'supervisor', protocol: PROTOCOL, nonce, proof: readinessProof(config, `client:${nonce}`) });
@@ -43,22 +54,30 @@ export async function brokerReady(config, timeout = 500) {
   } finally { socket.destroy(); }
 }
 
-/** At most one spawn per caller; the kernel socket bind elects one broker across processes. */
+/**
+ * At most one spawn per caller; the kernel socket bind elects one broker across processes.
+ * @param {NativeConfiguration} config
+ * @param {StartupOptions} [options]
+ */
 export function ensureBroker(config, options = {}) {
   const key = JSON.stringify([config.directory, config.installationId, config.hostSecret]);
-  if (!starting.has(key)) {
-    const pending = start(config, options).finally(() => { if (starting.get(key) === pending) starting.delete(key); });
-    starting.set(key, pending);
-  }
-  return starting.get(key);
+  const existing = starting.get(key);
+  if (existing) return existing;
+  const pending = start(config, options).finally(() => { if (starting.get(key) === pending) starting.delete(key); });
+  starting.set(key, pending);
+  return pending;
 }
 
+/**
+ * @param {NativeConfiguration} config
+ * @param {StartupOptions} [options]
+ */
 async function start(config, { timeout = 5000, idleTimeout = 30000, executable, worker } = {}) {
   if (await socketPresent(config)) return brokerReady(config, Math.min(timeout, 500));
   // A new native install owns a stable copy; older development installs may use the checkout.
   const installedWorker = join(config.directory, 'runtime/broker-worker.mjs');
   let installed = false;
-  try { await lstat(installedWorker); installed = true; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  try { await lstat(installedWorker); installed = true; } catch (error) { if (!isFileError(error, 'ENOENT')) throw error; }
   executable ??= installed ? join(config.directory, 'runtime/node') : process.execPath;
   worker ??= installed ? installedWorker : fileURLToPath(new URL('./broker-worker.mjs', import.meta.url));
   const child = spawn(executable, [worker, config.directory, String(idleTimeout)], {
@@ -74,7 +93,7 @@ async function start(config, { timeout = 5000, idleTimeout = 30000, executable, 
     while (Date.now() < end) {
       if (failed) throw new Error('broker-runtime-unavailable');
       if (await socketPresent(config)) return await brokerReady(config, Math.min(500, Math.max(1, end - Date.now())));
-      if (Number.isInteger(child.exitCode) && child.exitCode > 0) throw new Error('broker-start-failed');
+      if (child.exitCode !== null && child.exitCode > 0) throw new Error('broker-start-failed');
       await delay(25);
     }
     throw new Error('broker-start-timeout');
