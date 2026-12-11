@@ -13,7 +13,7 @@ on 11 November 2026. No Terminal commands or separate setup app are needed.
 2. Click **Browse directory**, then **Add → Upload plugin archive**.
 3. In the **New Plugin** window, click **click to upload**.
 4. Select the file ending in **-plugin.zip** and click **Open**. For example:
-   `Page-as-Context-ChatGPT-1.2.9-macOS-arm64-plugin.zip`.
+   `Page-as-Context-ChatGPT-2.2.10-macOS-arm64-plugin.zip`.
 5. Back in **New Plugin**, click **Add plugin** when the button becomes active.
 6. Wait for processing. In the verified installation this took about one minute,
    then ChatGPT opened **Plugins / Page as Context**.
@@ -43,9 +43,11 @@ in the [MCP user guide](../../docs/mcp-integration.md).
 
 ## Update or remove
 
-Upload the new **-plugin.zip** through the same **Settings → Plugins →
-Browse directory → Add → Upload plugin archive** flow. Finish the installation
-on the plugin page; uploading the archive alone is not the final step.
+1. Open the installed **Page as Context** plugin in ChatGPT and enter its edit view.
+2. Open the three-dot menu and choose **Upload new version**.
+3. Select the new ChatGPT **-plugin.zip** and complete the upload.
+
+The in-place update from **1.2.9** to **2.2.10** was verified by the user in ChatGPT Desktop.
 If you installed through a local catalog instead, update through that source.
 Return to the chat and ask the assistant to check plugin availability. If the
 client still exposes old or missing tools, try a new chat or restart ChatGPT;

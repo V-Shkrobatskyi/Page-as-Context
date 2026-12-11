@@ -24,13 +24,23 @@ Ready-to-install packages are available for **ChatGPT Desktop, Claude Desktop, C
 
 Choose the package for the exact application and follow its guide. A Claude Desktop MCPB and a plugin directory for another client are not interchangeable. The packages provide their local bridge/runtime; ordinary native setup does not require a separate HFS server or global Node installation.
 
-Download your application's package from the [GitHub release assets](https://github.com/V-Shkrobatskyi/Page-as-Context/releases). The example below shows extension release 2.2.7 with native packages 1.2.7; extension and package versions are separate.
+Download your application's package from the [GitHub release assets](https://github.com/V-Shkrobatskyi/Page-as-Context/releases). The example below shows extension release 2.2.7 with native packages 1.2.7. For 2.2.10, the extension and native package versions match.
 
 ![GitHub release assets with native packages for five AI applications highlighted](images/browsers-clients-platforms/github-release-assets.png)
 
 Enable MCP and **Enable native helper connections** in the extension, then **Apply settings**. Use **Copy setup info** to give the assistant the setup instructions, review setup changes, and compare the pairing code. Explicitly share a test tab in Read mode afterward.
 
 ![Native helper settings with helper connections enabled, Helper: ready, and Copy setup info](images/browsers-clients-platforms/native-helper-settings.png)
+
+### Update an installed ChatGPT plugin
+
+1. In ChatGPT, open the installed **Page as Context** plugin and enter its edit view.
+2. Open the three-dot menu and choose **Upload new version**.
+3. Select the new ChatGPT archive ending in **-plugin.zip**.
+
+This updates the existing plugin in place. The upgrade from 1.2.9 to 2.2.10 was verified in ChatGPT Desktop.
+
+If you installed through a local marketplace, update through that marketplace. If ChatGPT still exposes old or missing tools after the update, try a new chat or restart the app. If ChatGPT rejects the archive, record the exact error and your ChatGPT version.
 
 ## Consider Local HTTP for another compatible client
 
