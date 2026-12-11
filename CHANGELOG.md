@@ -30,6 +30,14 @@ store publication timestamps. Later store rollout dates must be recorded separat
 
 ## Version changes
 
+### 2.2.10 — unreleased
+
+- Align the Chrome and Firefox extension, the shared helper, and all five native AI-app packages at 2.2.10.
+- Separate MCP session state, access and approval handling, capture output, and write handling. Split shared-tab rendering from the MCP settings page and export handling from the popup.
+- Share text traversal in the export serializers and action timing and frame visibility logic across the browser adapters.
+- Consolidate desktop plugin startup and packaging utilities. Tighten types across the extension, native helper, HFS bridge, and verification scripts.
+- Reject malformed HFS client lists without replacing previously approved credentials.
+
 ### 2.2.9 — unreleased
 
 - Support simultaneous connections to multiple Chrome or Firefox profiles in Native Messaging plugins. Tab discovery combines authorized tabs from reachable profiles, and reads and writes stay with the profile that granted access.
