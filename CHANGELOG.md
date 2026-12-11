@@ -16,6 +16,7 @@ and artifact details belong in the linked GitHub Release.
 
 | Extension | Release date | Packages |
 | --- | --- | --- |
+| [2.2.8](https://github.com/V-Shkrobatskyi/Page-as-Context/releases/tag/v2.2.8) | 2026-11-22 | Chrome, Firefox and sources; ChatGPT, Claude Desktop/Code, Antigravity and GitHub Copilot app plugins 1.2.8; helper 0.2.5 |
 | [2.2.7](https://github.com/V-Shkrobatskyi/Page-as-Context/releases/tag/v2.2.7) | 2026-11-13 | Chrome, Firefox and sources; ChatGPT, Claude Desktop/Code, Antigravity and GitHub Copilot app plugins 1.2.7; helper 0.2.4 |
 | [2.2.1](https://github.com/V-Shkrobatskyi/Page-as-Context/releases/tag/v2.2.1) | 2026-11-06 | Chrome, Firefox and sources; ChatGPT 1.2.1; Claude MCPB 0.2.1 |
 | [2.2.0](https://github.com/V-Shkrobatskyi/Page-as-Context/releases/tag/v2.2.0) | 2026-11-04 | Chrome, Firefox and sources; ChatGPT 1.2.0; Claude MCPB 0.2.0 |
@@ -43,7 +44,7 @@ store publication timestamps. Later store rollout dates must be recorded separat
 - Support simultaneous connections to multiple Chrome or Firefox profiles in Native Messaging plugins. Tab discovery combines authorized tabs from reachable profiles, and reads and writes stay with the profile that granted access.
 - Set the extension source version to 2.2.9, all five native AI-app package source versions to 1.2.9, and the shared helper to 0.2.6.
 
-### 2.2.8 — unreleased
+### 2.2.8 — 2026-11-22
 
 - Restore capture and preview on Firefox Android by guarding the unavailable keyboard commands API during background startup and skipping its unsupported managed storage API while retaining personal data controls and desktop policy enforcement. Show the desktop-only MCP button as disabled on Android and enable selected-element capture and preview while keeping file saving unavailable.
 
@@ -53,7 +54,7 @@ store publication timestamps. Later store rollout dates must be recorded separat
 
 - Restore Maximum packing on pages with placeholders, accessible descriptions or inline errors. Preserve those fields as quoted attributes, distinguish them in subtree templates, and prevent shorthand from dropping them. Keep action-reference and MCP Write safety fallbacks.
 
-- Update the extension to 2.2.8, all five native AI-app packages to 1.2.8 and the shared helper to 0.2.5. These source versions do not imply GitHub publication or store approval.
+- Update the extension to 2.2.8, all five native AI-app packages to 1.2.8 and the shared helper to 0.2.5.
 
 ### 2.2.7 — 2026-11-13
 
