@@ -2,7 +2,8 @@
 
 Config schema: 1. Reviewed executable: HFS 3.3.4. MCP revision: 2025-11-25.
 The generated config embeds `auth.mjs` and `relay.mjs` verbatim after removal of
-module declarations. Edit sources and regenerate, never edit escaped JS.
+module declarations, along with the write tool map and relay deadline from the
+shared MCP catalog. Edit sources and regenerate the config from the extension.
 
 ## HTTP surface
 
